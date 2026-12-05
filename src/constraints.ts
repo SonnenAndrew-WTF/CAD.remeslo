@@ -74,8 +74,8 @@ export const CONSTRAINTS: ConstraintDef[] = [
   { kind: "fix", label: "Закрепить", glyph: "⚓", hint: "Коснитесь точки — она останется на месте при любых правках", first: ["pt"], second: [] },
   { kind: "length", label: "Длина", glyph: "↔", hint: "", first: ["line"], second: [], dim: true },
   { kind: "diameter", label: "Диаметр", glyph: "Ø", hint: "", first: ["circle"], second: [], dim: true },
-  { kind: "angle", label: "Угол", glyph: "∠", hint: "", first: ["line"], second: ["line"], dim: true },
-  { kind: "distance", label: "Расстояние", glyph: "↕", hint: "", first: ["line"], second: ["line"], dim: true },
+  { kind: "angle", label: "Угол", glyph: "∠", hint: "Коснитесь двух непараллельных отрезков — угловой размер между ними", first: ["line"], second: ["line"], dim: true },
+  { kind: "distance", label: "Расстояние", glyph: "↕", hint: "Коснитесь двух параллельных отрезков — размер расстояния между ними (почти параллельные станут параллельными)", first: ["line"], second: ["line"], dim: true },
 ];
 
 export const sameEnt = (a: EntRef, b: EntRef) => a.i === b.i && a.e === b.e && a.t === b.t;
@@ -151,11 +151,13 @@ export function toPoly(p: Profile): Profile {
 }
 
 /** Ближайший к точке элемент нужного типа в пределах tol; withOrigin — и начало координат/оси */
-export function pickEntity(profiles: Profile[], q: V2, tol: number, kinds: EntKind[], withOrigin = false): EntRef | null {
+export function pickEntity(profiles: Profile[], q: V2, tol: number, kinds: EntKind[], withOrigin = false, exclude?: EntRef | null): EntRef | null {
   let best: EntRef | null = null;
   let bestD = tol;
-  // Точки важнее линий: иначе в угол многоугольника невозможно попасть
+  // Точки важнее линий: иначе в угол многоугольника невозможно попасть.
+  // exclude — уже выбранный элемент: рядом стоящую вторую точку выбрать можно
   const consider = (ref: EntRef, d: number, bias = 0) => {
+    if (exclude && sameEnt(ref, exclude)) return;
     if (d - bias < bestD) [best, bestD] = [ref, d - bias];
   };
   profiles.forEach((p, i) => {

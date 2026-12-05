@@ -664,6 +664,10 @@ interface Draft {
   drag: (HandleRef & { orig: Profile }) | null;
   /** Первая точка размера (инструмент «Размер») */
   dimFirst: HandleRef | null;
+  /** Режим панели эскиза: рисование или связи и размеры */
+  panel: "draw" | "rel";
+  /** Последний инструмент рисования — к нему возвращается режим «Рисование» */
+  lastDraw: Tool;
   /** Отрезок, которому только что поставлен размер: касание другого отрезка — угол между ними */
   dimLine: { ent: EntRef; k: number } | null;
   /** Геометрические связи и их создание */
@@ -752,6 +756,8 @@ function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Sketch)
     drag: null,
     dimFirst: null,
     dimLine: null,
+    panel: "draw",
+    lastDraw: "rect",
   };
   // Вершины и рёбра тела в плоскости эскиза — для привязки (после sync: тела уже в сцене)
   refresh();
@@ -893,6 +899,8 @@ function snapFree(d: Draft, q: V2): V2 {
 
 function setTool(t: Tool) {
   const d = draft!;
+  d.panel = t === "constraint" || t === "dim" ? "rel" : "draw";
+  if (d.panel === "draw") d.lastDraw = t;
   if (t !== "line") keepOpenPoly(d);
   d.stroke = null;
   d.autoHint = null;
@@ -1255,23 +1263,64 @@ function addDim(d: Draft, ent: EntRef): number {
  * Второй отрезок после первого: непараллельные — угловой размер, параллельные — расстояние
  * между ними. Длина, поставленная первым касанием, заменяется (её снимок уже в «шаге назад»)
  */
-function addPairDim(d: Draft, first: { ent: EntRef; k: number }, ent: EntRef) {
+/**
+ * Отрезки, нарисованные пером «почти параллельно», считаем параллельными: в «Размере» —
+ * до 5°, а явная кнопка «Расстояние» (пользователь сам сказал, что нужно) — до 20°
+ */
+const PAR_DEG = 5;
+const PAR_DEG_EXPLICIT = 20;
+
+function addPairDim(d: Draft, first: { ent: EntRef; k: number }, ent: EntRef, want?: "angle" | "distance") {
   const l1 = lineOf(d.profiles, first.ent);
   const l2 = lineOf(d.profiles, ent);
   const g = angleGeom(l1, l2);
+  const deg = g ? (g.angle * 180) / Math.PI : 0;
+  const lim = want === "distance" ? PAR_DEG_EXPLICIT : PAR_DEG;
+  const nearPar = !g || deg < lim || deg > 180 - lim;
   const mid: V2 = [(l2[0][0] + l2[1][0]) / 2, (l2[0][1] + l2[1][1]) / 2];
   const dist = dist2(mid, footOnLine(mid, l1[0], l1[1]));
-  if (!g && dist < 1e-6) return toast("Отрезки на одной прямой — угла и расстояния между ними нет");
-  const kind: ConstraintKind = g ? "angle" : "distance";
-  const same = (c: Constraint) => c.kind === kind && ((sameEnt(c.a, first.ent) && sameEnt(c.b, ent)) || (sameEnt(c.a, ent) && sameEnt(c.b, first.ent)));
-  if (d.constraints.some(same)) return toast("Этот размер уже нанесён");
+  const kind: ConstraintKind = want ?? (nearPar ? "distance" : "angle");
+  if (kind === "distance" && !nearPar) return toast(`Отрезки не параллельны (угол ${fmt(deg)}°) — для них угловой размер`);
+  if (kind === "angle" && !g) return toast("Отрезки параллельны — угла между ними нет; нужен размер «Расстояние»");
+  if (kind === "distance" && dist < 1e-6) return toast("Отрезки на одной прямой — расстояние между ними равно нулю");
+  const pair = (c: Constraint, k: ConstraintKind) => c.kind === k && ((sameEnt(c.a, first.ent) && sameEnt(c.b, ent)) || (sameEnt(c.a, ent) && sameEnt(c.b, first.ent)));
+  if (d.constraints.some((c) => pair(c, kind))) return toast("Этот размер уже нанесён");
   if (first.k >= 0 && d.constraints[first.k]?.kind === "length") d.constraints.splice(first.k, 1);
   else keepStep(d);
-  const v = g ? +((g.angle * 180) / Math.PI).toFixed(2) : +dist.toFixed(4);
+  // Почти параллельные делаем параллельными — иначе расстояние между ними не определено
+  if (kind === "distance" && g && !d.constraints.some((c) => pair(c, "parallel"))) d.constraints.push(...prepareProfiles(d.profiles, { kind: "parallel", a: first.ent, b: ent }), { kind: "parallel", a: first.ent, b: ent, auto: true });
+  const v = kind === "angle" ? +deg.toFixed(2) : +dist.toFixed(4);
   d.constraints.push({ kind, a: first.ent, b: ent, v });
-  toast(g ? `∠ ${fmt(v)}° — угол между отрезками` : `↕ ${fmt(v)} мм — расстояние между параллельными`);
+  toast(kind === "angle" ? `∠ ${fmt(v)}° — угол между отрезками` : `↕ ${fmt(v)} мм — расстояние между параллельными отрезками`);
   haptic("tick");
   renderProps();
+}
+
+/**
+ * Точка, перетащенная на точку или линию другой фигуры (или на другой конец своей линии),
+ * соединяется с ней связью — так «Точками» можно соединять фигуры
+ */
+function attachDropped(d: Draft, i: number, h: number) {
+  const P = d.profiles[i];
+  const q = handles(P)[h];
+  if (!q || (P.kind === "rect" && h === 4)) return;
+  const linked = (r: EntRef) => d.constraints.some((c) => c.kind === "coincident" && ((sameEnt(c.a, r) && c.b.i === i && c.b.e === h) || (sameEnt(c.b, r) && c.a.i === i && c.a.e === h)));
+  for (let j = 0; j < d.profiles.length; j++) {
+    const Q = d.profiles[j];
+    const hs = handles(Q);
+    for (let k = 0; k < hs.length; k++) {
+      if ((j === i && k === h) || (Q.kind === "rect" && k === 4)) continue;
+      // В своей фигуре — только концы открытой линии
+      if (j === i && !(Q.kind === "path" && (k === 0 || k === hs.length - 1) && (h === 0 || h === hs.length - 1))) continue;
+      if (dist2(hs[k], q) > 1e-6) continue;
+      const r: EntRef = { i: j, e: k, t: "pt" };
+      if (linked(r)) return;
+      d.constraints.push({ kind: "coincident", a: r, b: { i, e: h, t: "pt" } });
+      toast("● Точки соединены (связь «Совпадение»)");
+      haptic("confirm");
+      return;
+    }
+  }
 }
 
 /** Связи эскиза нельзя выполнить все сразу */
@@ -1433,7 +1482,9 @@ view.onSketch = (type, p0, hot, raw, snap) => {
       d.profiles[d.drag.i] = moveHandle(d.drag.orig, d.drag.h, p);
     } else if (type === "up" && d.drag) {
       // Касание без движения — не шаг истории
-      if (d.undo.length && JSON.parse(d.undo[d.undo.length - 1]).profiles[d.drag.i] && JSON.stringify(d.profiles[d.drag.i]) === JSON.stringify(d.drag.orig)) d.undo.pop();
+      const moved = JSON.stringify(d.profiles[d.drag.i]) !== JSON.stringify(d.drag.orig);
+      if (!moved && d.undo.length && JSON.parse(d.undo[d.undo.length - 1]).profiles[d.drag.i]) d.undo.pop();
+      if (moved) attachDropped(d, d.drag.i, d.drag.h);
       d.drag = null;
       renderProps();
     }
@@ -1553,7 +1604,7 @@ function addConstraintTap(d: Draft, raw: V2) {
   if (d.conKind === "equal" && d.conFirst) kinds = [d.conFirst.t];
   // Начало координат и оси — для связей, где второй элемент может быть опорным
   const withOrigin = ["parallel", "perpendicular", "collinear", "tangent", "coincident", "onLine"].includes(d.conKind);
-  const hit = pickEntity(d.profiles, raw, tol, kinds, withOrigin);
+  const hit = pickEntity(d.profiles, raw, tol, kinds, withOrigin, d.conFirst);
   if (!hit) return toast(def.hint);
   if (!def.second.length) {
     if (hit.i === ORIGIN) return toast(def.hint);
@@ -1575,6 +1626,9 @@ function addConstraintTap(d: Draft, raw: V2) {
   d.conFirst = null;
   if (a.i === hit.i && a.e === hit.e && a.t === hit.t) return toast("Нужны два разных элемента");
   if (a.i === ORIGIN && hit.i === ORIGIN) return toast("Нужен хотя бы один элемент эскиза");
+  if (d.conKind === "distance" || d.conKind === "angle") return addPairDim(d, { ent: a, k: -1 }, hit, d.conKind);
+  const dup = d.constraints.some((c) => c.kind === d.conKind && ((sameEnt(c.a, a) && sameEnt(c.b, hit)) || (sameEnt(c.a, hit) && sameEnt(c.b, a))));
+  if (dup) return toast(d.conKind === "coincident" ? "Эти точки уже соединены" : "Такая связь уже есть");
   keepStep(d);
   const c: Constraint = { kind: d.conKind, a, b: hit };
   d.constraints.push(...prepareProfiles(d.profiles, c), c);
@@ -2574,7 +2628,7 @@ function toggleOrtho() {
 
 function renderConstraintSection(root: HTMLElement, d: Draft) {
   const grid = el("div", { className: "con-grid" });
-  for (const c of CONSTRAINTS.filter((x) => !x.dim)) {
+  for (const c of CONSTRAINTS.filter((x) => !x.dim || x.kind === "distance" || x.kind === "angle")) {
     const b = el("button", { className: d.conKind === c.kind ? "on" : "", title: c.hint }, el("span", { className: "ico", textContent: c.glyph }), c.label);
     if (d.tool !== "constraint") b.classList.remove("on");
     b.addEventListener("click", () => {
@@ -2587,8 +2641,13 @@ function renderConstraintSection(root: HTMLElement, d: Draft) {
     });
     grid.append(b);
   }
+  // Размер элемента (длина, диаметр) и до ребра — инструмент «Размер»
+  const dimBtn = el("button", { className: d.tool === "dim" ? "on" : "", title: "Длина отрезка, диаметр, размер до ребра" }, el("span", { className: "ico", textContent: "↔" }), "Размер");
+  dimBtn.addEventListener("click", () => setTool("dim"));
+  grid.append(dimBtn);
   root.append(grid);
-  if (d.tool === "constraint") root.append(el("p", { className: "hint", textContent: CONSTRAINTS.find((c) => c.kind === d.conKind)!.hint }));
+  if (d.tool === "dim") root.append(el("p", { className: "hint", textContent: TOOLS.find((t) => t.id === "dim")!.hint }));
+  else if (d.tool === "constraint") root.append(el("p", { className: "hint", textContent: CONSTRAINTS.find((c) => c.kind === d.conKind)!.hint }));
   else root.append(el("p", { className: "hint", textContent: "Выберите тип связи и коснитесь элементов эскиза." }));
   d.constraints.forEach((c, k) => {
     const def = CONSTRAINTS.find((x) => x.kind === c.kind)!;
@@ -2641,8 +2700,20 @@ function renderSketchPanel(root: HTMLElement) {
   const d = draft!;
   // «Готово» и «Отмена» — всегда наверху, не прокручиваются
   root.append(el("div", { className: "sticky-actions" }, buttonRow(["✓ Готово", finishSketch, "primary"], ["Отмена", cancelSketch])));
+  // Два режима: рисование фигур или связи и размеры (у каждого свои инструменты)
+  root.append(
+    segmented(
+      [
+        ["draw", "✎ Рисование"],
+        ["rel", "∥ Связи и размеры"],
+      ],
+      d.panel,
+      (v) => setSketchPanel(d, v as Draft["panel"]),
+    ),
+  );
+  if (d.panel === "rel") return renderRelPanel(root, d);
   const tools = el("div", { className: "tools" });
-  for (const t of TOOLS) {
+  for (const t of TOOLS.filter((x) => x.id !== "constraint" && x.id !== "dim")) {
     const b = el("button", { className: d.tool === t.id ? "on" : "", title: t.label }, el("span", { className: "ico", textContent: t.ico }), t.label);
     b.addEventListener("click", () => setTool(t.id));
     tools.append(b);
@@ -2667,30 +2738,6 @@ function renderSketchPanel(root: HTMLElement) {
   else toolsBox.append(buttonRow(["↶ Шаг назад", stepBack]));
   if (d.tool === "select" && d.sel && d.profiles[d.sel.i]) renderPointSection(toolsBox, d);
   root.append(section("sk-tools", "Инструменты", true, toolsBox));
-  // Связи и размеры — отдельные разделы, видны при любом инструменте
-  const conBox = el("div");
-  renderConstraintSection(conBox, d);
-  const nCon = d.constraints.filter((c) => !CONSTRAINTS.find((x) => x.kind === c.kind)?.dim).length;
-  root.append(section("sk-cons", `Связи (${nCon})`, true, conBox));
-  const dimBox = el("div");
-  renderDimSection(dimBox, d);
-  const nDim = d.constraints.filter((c) => CONSTRAINTS.find((x) => x.kind === c.kind)?.dim).length + d.refDims.length;
-  if (d.refDims.length) {
-    dimBox.append(
-      buttonRow([
-        `Убрать размеры до граней (${d.refDims.length})`,
-        () => {
-          keepStep(d);
-          d.refDims = [];
-          renderProps();
-          drawDraft();
-        },
-      ]),
-    );
-  }
-  if (!dimBox.childNodes.length) dimBox.append(el("p", { className: "hint", textContent: "Размеров нет. Инструмент «Размер»: касание отрезка — длина, двух отрезков — угол или расстояние." }));
-  root.append(section("sk-dims", `Размеры (${nDim})`, nDim > 0, dimBox));
-
   const profBox = el("div");
   d.profiles.forEach((p, i) => {
     const del = el("button", { textContent: "✕", title: "Удалить" });
@@ -2713,6 +2760,40 @@ function renderSketchPanel(root: HTMLElement) {
   });
   if (!d.profiles.length) profBox.append(el("p", { className: "hint", textContent: "Нарисуйте контур пальцем или стилусом. Два пальца — сдвиг и масштаб вида." }));
   root.append(section("sk-profiles", `Фигуры (${d.profiles.length})`, false, profBox));
+}
+
+/** Переключить режим панели эскиза; инструмент меняется вместе с ним */
+function setSketchPanel(d: Draft, v: Draft["panel"]) {
+  if (d.panel === v) return;
+  if (v === "rel" && d.tool !== "constraint" && d.tool !== "dim") d.lastDraw = d.tool;
+  d.panel = v;
+  setTool(v === "rel" ? "constraint" : d.lastDraw);
+}
+
+/** Режим «Связи и размеры»: типы связей, размеры, их списки */
+function renderRelPanel(root: HTMLElement, d: Draft) {
+  const conBox = el("div");
+  renderConstraintSection(conBox, d);
+  conBox.append(buttonRow(["↶ Шаг назад", stepBack]));
+  const nCon = d.constraints.filter((c) => !CONSTRAINTS.find((x) => x.kind === c.kind)?.dim).length;
+  root.append(section("sk-cons", `Связи (${nCon})`, true, conBox));
+  const dimBox = el("div");
+  renderDimSection(dimBox, d);
+  const nDim = d.constraints.filter((c) => CONSTRAINTS.find((x) => x.kind === c.kind)?.dim).length + d.refDims.length;
+  if (d.refDims.length)
+    dimBox.append(
+      buttonRow([
+        `Убрать размеры до граней (${d.refDims.length})`,
+        () => {
+          keepStep(d);
+          d.refDims = [];
+          renderProps();
+          drawDraft();
+        },
+      ]),
+    );
+  if (!dimBox.childNodes.length) dimBox.append(el("p", { className: "hint", textContent: "Размеров нет. «Размер»: касание отрезка — длина, двух отрезков — угол или расстояние. «Расстояние» — между параллельными отрезками." }));
+  root.append(section("sk-dims", `Размеры (${nDim})`, true, dimBox));
 }
 
 function renderExtrudePanel(root: HTMLElement, sk: Sketch, prof: Profile) {
