@@ -2251,12 +2251,12 @@ function syncPlaneTool() {
 function planeToolTap(pick: Pick) {
   const t = planeTool;
   if (t.method === "points") {
-    if (pick?.kind !== "vertex") return toast("Коснитесь вершины тела (угла)");
+    if (pick?.kind !== "vertex") return toast("Коснитесь вершины тела или точки эскиза");
     t.pts = t.pts.length >= 3 ? [pick.at] : [...t.pts, pick.at];
     return refresh();
   }
   if (t.method === "point" && !t.through) {
-    if (pick?.kind !== "vertex") return toast("Коснитесь вершины тела (угла)");
+    if (pick?.kind !== "vertex") return toast("Коснитесь вершины тела или точки эскиза");
     t.through = pick.at;
     return refresh();
   }
@@ -2344,7 +2344,7 @@ function renderPlaneTool(root: HTMLElement) {
   }
   if (t.method === "point") {
     const p = t.through;
-    root.append(el("p", { className: "hint", textContent: p ? `Точка: ${p.map((v) => fmt(v)).join("; ")}. Плоскость пройдёт через неё параллельно выбранной.` : "Коснитесь вершины тела — через неё пройдёт плоскость." }));
+    root.append(el("p", { className: "hint", textContent: p ? `Точка: ${p.map((v) => fmt(v)).join("; ")}. Плоскость пройдёт через неё параллельно выбранной.` : "Коснитесь вершины тела или точки эскиза — через неё пройдёт плоскость." }));
     if (p)
       root.append(
         buttonRow([
@@ -2357,7 +2357,7 @@ function renderPlaneTool(root: HTMLElement) {
       );
   }
   if (t.method === "points") {
-    root.append(el("p", { className: "hint", textContent: `Коснитесь трёх вершин тел. Выбрано: ${t.pts.length} из 3.` }));
+    root.append(el("p", { className: "hint", textContent: `Коснитесь трёх вершин тел или точек эскизов. Выбрано: ${t.pts.length} из 3.` }));
     if (t.pts.length === 3 && !computePlane()) root.append(el("p", { className: "hint", textContent: "Точки лежат на одной прямой — выберите другие." }));
   }
   root.append(

@@ -10,7 +10,7 @@ import type { Body, RefPlane, Sketch } from "./doc";
 import { mesh, type Shape } from "./kernel";
 import { sketchRegions } from "./regions";
 import { definedProfiles } from "./constraints";
-import { closestOnSegment, dot, isClosed, outline, sub, toLocal, toWorld, type Profile, type SketchPlane, type V2, type Vec3 } from "./sketch";
+import { arcGeom, closestOnSegment, dot, handles, isClosed, outline, sub, toLocal, toWorld, type Profile, type SketchPlane, type V2, type Vec3 } from "./sketch";
 
 const TAP_MAX_MOVE = 10; // px
 const TAP_MAX_TIME = 450; // ms
@@ -42,7 +42,8 @@ export type Pick =
   /** region — номер авто-области (если область не совпадает с целым профилем) */
   | { kind: "profile"; sketchId: number; index: number; region?: number }
   | { kind: "plane"; id: number }
-  | { kind: "vertex"; id: number; at: Vec3 }
+  /** Вершина тела (id — тело) или точка эскиза (sketchId, id = -1) */
+  | { kind: "vertex"; id: number; at: Vec3; sketchId?: number }
   | null;
 
 export interface SubSelection {
@@ -893,6 +894,27 @@ export class Viewport {
           const d = Math.hypot(((p.x + 1) / 2) * r.width - (cx - r.left), ((1 - p.y) / 2) * r.height - (cy - r.top));
           if (d >= bestD || v.distanceTo(origin) > surfaceDist * 1.01 + 0.5) continue;
           best = { kind: "vertex", id, at: [v.x, v.y, v.z] };
+          bestD = d;
+        }
+      }
+    }
+    // Точки видимых эскизов: углы, концы линий, центры окружностей и дуг
+    for (const sk of this.shownSketches.keys()) {
+      for (const pr of sk.profiles) {
+        const pts = [...handles(pr)];
+        if (pr.kind === "arc") {
+          const g = arcGeom(pr);
+          if (g) pts.push(g.c);
+        }
+        for (const q of pts) {
+          const w = toWorld(sk.plane, q);
+          v.set(w[0], w[1], w[2]);
+          const p = v.clone().project(this.camera);
+          if (p.z > 1) continue;
+          const d = Math.hypot(((p.x + 1) / 2) * r.width - (cx - r.left), ((1 - p.y) / 2) * r.height - (cy - r.top));
+          // При равенстве выигрывает точка эскиза (она могла лечь на вершину тела)
+          if (d > bestD || v.distanceTo(origin) > surfaceDist * 1.01 + 0.5) continue;
+          best = { kind: "vertex", id: -1, sketchId: sk.id, at: [+w[0].toFixed(6), +w[1].toFixed(6), +w[2].toFixed(6)] };
           bestD = d;
         }
       }
