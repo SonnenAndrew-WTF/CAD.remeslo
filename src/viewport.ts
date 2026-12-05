@@ -32,7 +32,7 @@ const ISO_DIR: Vec3 = [0.5, -0.68, 0.53];
 const HEAVY_TRIANGLES = 400_000;
 
 /** auto — без режимов: у ребра выбирается ребро, иначе грань (тело — двойным касанием) */
-export type PickMode = "auto" | "body" | "face" | "edge" | "vertex";
+export type PickMode = "auto" | "body" | "face" | "edge" | "vertex" | "curve";
 export type Projection = "persp" | "ortho";
 
 export type Pick =
@@ -42,6 +42,8 @@ export type Pick =
   /** region — номер авто-области (если область не совпадает с целым профилем) */
   | { kind: "profile"; sketchId: number; index: number; region?: number }
   | { kind: "plane"; id: number }
+  /** Точка на кривой (ребро тела или линия эскиза): ломаная кривой в мире и доля длины s (0…1) */
+  | { kind: "curve"; pts: Vec3[]; s: number; at: Vec3 }
   /** Вершина тела (id — тело) или точка эскиза (sketchId, id = -1) */
   | { kind: "vertex"; id: number; at: Vec3; sketchId?: number }
   | null;
@@ -804,6 +806,7 @@ export class Viewport {
     const meshes = [...this.groups.values()].filter((g) => this.lockedPickable || !g.userData.locked).map((g) => g.children[0]);
     const bodyHit = this.raycaster.intersectObjects(meshes, false)[0];
     if (mode === "vertex") return this.pickVertex(cx, cy, bodyHit?.distance ?? Infinity);
+    if (mode === "curve") return this.pickCurve(cx, cy, bodyHit?.distance ?? Infinity);
     if (withProfiles) {
       const fills = this.sketchRoot.children.flatMap((g) => g.children.filter((c) => c.userData.fill));
       const profHit = this.raycaster.intersectObjects(fills, false)[0];
@@ -875,6 +878,75 @@ export class Viewport {
       }
     }
     return best;
+  }
+
+  /** Кривые, по которым можно выбрать точку: рёбра тел и линии видимых эскизов (ломаные в мире) */
+  private curves(): Vec3[][] {
+    const out: Vec3[][] = [];
+    const a = new THREE.Vector3();
+    for (const g of this.groups.values()) {
+      const pos = (g.children[1] as THREE.LineSegments).geometry.getAttribute("position");
+      for (const eg of g.userData.edgeGroups as { start: number; count: number }[]) {
+        const pts: Vec3[] = [];
+        for (let i = eg.start; i + 1 < eg.start + eg.count; i += 2) {
+          if (!pts.length) pts.push(a.fromBufferAttribute(pos, i).add(g.position).toArray() as Vec3);
+          pts.push(a.fromBufferAttribute(pos, i + 1).add(g.position).toArray() as Vec3);
+        }
+        if (pts.length >= 2) out.push(pts);
+      }
+    }
+    for (const sk of this.shownSketches.keys()) {
+      for (const pr of sk.profiles) {
+        if (pr.kind === "region") continue;
+        const o = pr.kind === "path" ? pr.pts : pr.kind === "axis" ? [pr.a, pr.b] : outline(pr);
+        const loop = isClosed(pr) ? [...o, o[0]] : o;
+        if (loop.length >= 2) out.push(loop.map((q) => toWorld(sk.plane, q)));
+      }
+    }
+    return out;
+  }
+
+  /** Точка на ближайшей к пальцу кривой, не закрытая поверхностью тела */
+  private pickCurve(cx: number, cy: number, surfaceDist: number): Pick {
+    const r = this.renderer.domElement.getBoundingClientRect();
+    const px = cx - r.left;
+    const py = cy - r.top;
+    const origin = this.raycaster.ray.origin;
+    const scr = (w: Vec3) => {
+      const p = v3(w).project(this.camera);
+      return { x: ((p.x + 1) / 2) * r.width, y: ((1 - p.y) / 2) * r.height, z: p.z };
+    };
+    let best: { pts: Vec3[]; seg: number; t: number } | null = null;
+    let bestD = EDGE_PICK_PX * 1.3;
+    for (const pts of this.curves()) {
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const sa = scr(pts[i]);
+        const sb = scr(pts[i + 1]);
+        if (sa.z > 1 || sb.z > 1) continue;
+        const dx = sb.x - sa.x;
+        const dy = sb.y - sa.y;
+        const len2 = dx * dx + dy * dy;
+        const t = len2 ? Math.min(1, Math.max(0, ((px - sa.x) * dx + (py - sa.y) * dy) / len2)) : 0;
+        const d = Math.hypot(sa.x + t * dx - px, sa.y + t * dy - py);
+        if (d >= bestD) continue;
+        const w = v3(pts[i]).lerp(v3(pts[i + 1]), t);
+        if (w.distanceTo(origin) > surfaceDist * 1.01 + 0.5) continue;
+        best = { pts, seg: i, t };
+        bestD = d;
+      }
+    }
+    if (!best) return null;
+    // Доля длины кривой до точки касания
+    const { pts, seg, t } = best;
+    const len = (i: number) => v3(pts[i]).distanceTo(v3(pts[i + 1]));
+    let total = 0;
+    let before = 0;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      if (i < seg) before += len(i);
+      total += len(i);
+    }
+    const at = v3(pts[seg]).lerp(v3(pts[seg + 1]), t).toArray() as Vec3;
+    return { kind: "curve", pts, s: total > 0 ? (before + len(seg) * t) / total : 0, at };
   }
 
   /** Вершина тела (конец ребра) ближе всего к пальцу, не закрытая поверхностью */

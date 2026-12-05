@@ -303,6 +303,8 @@ button.primary:active { box-shadow: inset 3px 3px 7px rgba(0,0,0,.3); }
 }
 .segmented button { flex: 1; height: 36px; font-size: 13px; box-shadow: none; border-radius: var(--r-sm); }
 .segmented button.on { box-shadow: var(--raised-sm); }
+.segmented.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); }
+.segmented.grid3 button { min-width: 0; padding: 0 4px; }
 .prof { border-radius: var(--r-md); box-shadow: var(--pressed-sm); padding: 8px 10px; margin: 10px 0; }
 .prof-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 600; }
 .prof-head button { width: 34px; height: 30px; font-size: 13px; }

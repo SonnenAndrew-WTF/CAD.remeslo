@@ -36,6 +36,7 @@ import {
   arcGeom,
   anglePlane,
   offsetPlane,
+  planeFrom,
   plane3,
   centroid,
   closestOnSegment,
@@ -214,7 +215,7 @@ view.onTap = (pick: Pick) => {
     return selectProfile({ sketchId: pick.sketchId, index: -1, regions });
   }
   if (pick.kind === "plane") return selectPlane(pick.id);
-  if (pick.kind === "vertex") return;
+  if (pick.kind === "vertex" || pick.kind === "curve") return;
   // Двойное касание одного тела — выбрать тело целиком (вместо грани/ребра)
   const now = performance.now();
   const twice = lastTap && lastTap.bodyId === pick.id && now - lastTap.t < DOUBLE_TAP_MS;
@@ -715,7 +716,7 @@ function pickPlane(pick: Pick) {
     const sk = doc.getSketch(pick.sketchId)!;
     return startSketch(sk.plane, sk.hostBodyId);
   }
-  if (pick.kind === "edge" || pick.kind === "vertex") return;
+  if (pick.kind === "edge" || pick.kind === "vertex" || pick.kind === "curve") return;
   const body = doc.get(pick.id)!;
   const plane = K.facePlane(body.shape, pick.faceId);
   if (!plane) return toast("Эскиз можно рисовать только на плоской грани", true);
@@ -2151,7 +2152,7 @@ function applyShell() {
 }
 
 // ---------- вспомогательные плоскости ----------
-type PlaneMethod = "offset" | "angle" | "points" | "point";
+type PlaneMethod = "offset" | "angle" | "points" | "point" | "curve";
 const planeTool = {
   method: "offset" as PlaneMethod,
   /** XY / XZ / YZ, "p:<id>" — своя плоскость, "face" — грань тела */
@@ -2164,7 +2165,40 @@ const planeTool = {
   pts: [] as Vec3[],
   /** Точка, через которую проходит плоскость (способ «Через точку») */
   through: null as Vec3 | null,
+  /** Кривая (ломаная в мире) и положение точки на ней — доля длины 0…1 */
+  curve: null as Vec3[] | null,
+  curveAt: 0.5,
 };
+
+/** Точка на ломаной по доле длины и касательная в ней */
+function curveFrame(pts: Vec3[], s: number): { at: Vec3; tan: Vec3 } | null {
+  const lens = pts.slice(1).map((q, i) => Math.hypot(q[0] - pts[i][0], q[1] - pts[i][1], q[2] - pts[i][2]));
+  const total = lens.reduce((a, b) => a + b, 0);
+  if (!(total > 1e-9)) return null;
+  const pointAt = (L: number): Vec3 => {
+    L = Math.max(0, Math.min(total, L));
+    for (let i = 0; i < lens.length; i++) {
+      if (L <= lens[i] || i === lens.length - 1) {
+        const t = lens[i] ? Math.min(1, L / lens[i]) : 0;
+        const [a, b] = [pts[i], pts[i + 1]];
+        return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+      }
+      L -= lens[i];
+    }
+    return pts[pts.length - 1];
+  };
+  const L = Math.max(0, Math.min(1, s)) * total;
+  // Касательная — по соседним точкам кривой (сглаживает ломаную дуг и окружностей)
+  const e = Math.min(total * 0.01, 0.5);
+  const a = pointAt(L - e);
+  const b = pointAt(L + e);
+  const tan: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const n = Math.hypot(...tan);
+  if (n < 1e-12) return null;
+  return { at: pointAt(L), tan: [tan[0] / n, tan[1] / n, tan[2] / n] };
+}
+
+const curveLength = (pts: Vec3[]) => pts.slice(1).reduce((acc, q, i) => acc + Math.hypot(q[0] - pts[i][0], q[1] - pts[i][1], q[2] - pts[i][2]), 0);
 
 function beginPlane() {
   if (mode === "sketch") return;
@@ -2175,6 +2209,7 @@ function beginPlane() {
   selPlane = null;
   planeTool.pts = [];
   planeTool.through = null;
+  planeTool.curve = null;
   refresh();
 }
 
@@ -2196,6 +2231,10 @@ function basePlane(): SketchPlane | null {
 function computePlane(): SketchPlane | null {
   const t = planeTool;
   if (t.method === "points") return t.pts.length === 3 ? plane3(t.pts[0], t.pts[1], t.pts[2]) : null;
+  if (t.method === "curve") {
+    const f = t.curve && curveFrame(t.curve, t.curveAt);
+    return f ? planeFrom(f.at, f.tan) : null;
+  }
   const base = basePlane();
   if (!base) return null;
   if (t.method === "offset") return offsetPlane(base, t.dist);
@@ -2218,6 +2257,7 @@ function computePlane(): SketchPlane | null {
 function planeToolPickMode(): PickMode {
   const t = planeTool;
   if (t.method === "points") return "vertex";
+  if (t.method === "curve") return "curve";
   // Через точку: сначала вершина, потом (по желанию) грань — базовая плоскость
   if (t.method === "point") return t.through ? "face" : "vertex";
   if (t.method === "angle" && t.axis === "edge") return "edge";
@@ -2253,6 +2293,12 @@ function planeToolTap(pick: Pick) {
   if (t.method === "points") {
     if (pick?.kind !== "vertex") return toast("Коснитесь вершины тела или точки эскиза");
     t.pts = t.pts.length >= 3 ? [pick.at] : [...t.pts, pick.at];
+    return refresh();
+  }
+  if (t.method === "curve") {
+    if (pick?.kind !== "curve") return toast("Коснитесь ребра тела или линии эскиза");
+    t.curve = pick.pts;
+    t.curveAt = Math.round(pick.s * 1000) / 1000;
     return refresh();
   }
   if (t.method === "point" && !t.through) {
@@ -2300,17 +2346,19 @@ function renderPlaneTool(root: HTMLElement) {
   root.append(
     el("h3", { textContent: "Новая плоскость" }),
     segmented(
-      [["offset", "Смещение"], ["angle", "Под углом"], ["point", "Через точку"], ["points", "3 точки"]],
+      [["offset", "Смещение"], ["angle", "Под углом"], ["point", "Через точку"], ["curve", "На кривой"], ["points", "3 точки"]],
       t.method,
       (v) => {
         t.method = v as PlaneMethod;
         t.pts = [];
         t.through = null;
+        t.curve = null;
         refresh();
       },
     ),
   );
-  if (t.method !== "points") {
+  root.lastElementChild?.classList.add("grid3");
+  if (t.method !== "points" && t.method !== "curve") {
     const opts: [string, string][] = [["XY", "Плоскость XY"], ["XZ", "Плоскость XZ"], ["YZ", "Плоскость YZ"], ...doc.planes.map((p) => [`p:${p.id}`, p.name] as [string, string])];
     if (t.facePlane) opts.push(["face", "Грань тела"]);
     root.append(
@@ -2341,6 +2389,23 @@ function renderPlaneTool(root: HTMLElement) {
       }),
     );
     if (t.axis === "edge") root.append(el("p", { className: "hint", textContent: t.edge ? "Ребро выбрано. Можно коснуться другого." : "Коснитесь прямого ребра тела — оно станет осью." }));
+  }
+  if (t.method === "curve") {
+    if (!t.curve) root.append(el("p", { className: "hint", textContent: "Коснитесь ребра тела или линии эскиза — плоскость встанет в этой точке перпендикулярно кривой." }));
+    else {
+      const L = curveLength(t.curve);
+      root.append(
+        numberField("Положение, %", +(t.curveAt * 100).toFixed(1), (v) => {
+          t.curveAt = Math.max(0, Math.min(100, v)) / 100;
+          refresh();
+        }),
+        numberField("От начала, мм", +(t.curveAt * L).toFixed(2), (v) => {
+          t.curveAt = L > 0 ? Math.max(0, Math.min(L, v)) / L : 0;
+          refresh();
+        }),
+        el("p", { className: "hint", textContent: `Длина кривой ${fmt(L)} мм. Коснитесь другого места кривой — плоскость переедет туда.` }),
+      );
+    }
   }
   if (t.method === "point") {
     const p = t.through;
@@ -3119,6 +3184,7 @@ function renderMultiPanel(root: HTMLElement, sel: Body[]) {
 const PICK_HINTS: Record<PickMode, string> = {
   auto: "Касание пером — грань, у самого ребра — ребро; двойное касание — тело целиком. Удержание пера на плоской грани — эскиз на ней.",
   vertex: "Касайтесь вершин тел.",
+  curve: "Касайтесь ребра тела или линии эскиза.",
   body: "Касание — выбрать тело или профиль эскиза. «Рамка» — выбрать несколько тел.",
   face: "Касайтесь граней, чтобы выбрать их. Одна плоская грань — можно тянуть стрелкой (тяни-толкай).",
   edge: "Касайтесь рёбер, чтобы выбрать их для скругления или фаски. Повторное касание снимает выбор.",
@@ -3310,7 +3376,7 @@ function refresh() {
   view.hoverBody = mode === "normal" && pickMode === "body";
   // Подсветка под курсором: плоские грани при выборе плоскости, иначе — по режиму выбора
   const hoverPick = toolPick ?? (mode === "pickPlane" ? "face" : mode === "normal" ? pickMode : "body");
-  view.hoverMode = hoverPick === "face" || hoverPick === "edge" || hoverPick === "auto" ? hoverPick : null;
+  view.hoverMode = hoverPick === "face" || hoverPick === "edge" || hoverPick === "auto" ? hoverPick : hoverPick === "curve" ? "edge" : null;
   view.hoverFilter = mode === "pickPlane" || (mode === "plane" && toolPick === "face") ? isPlanar : null;
   // Сначала ручка вытягивания: от неё зависит, к чему sync прикрепит манипулятор
   syncExtrude();
