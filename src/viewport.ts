@@ -179,6 +179,8 @@ export class Viewport {
   /** Ограничение масштаба по телу: свободно по осям, X=Y (цилиндр) или только равномерно */
   scaleRule: (bodyId: number) => "free" | "xy" | "uniform" = () => "uniform";
   onDimEdit: (id: string, label: HTMLElement) => void = () => {};
+  /** Удержание подписи размера — контекстное меню */
+  onDimMenu: (id: string, label: HTMLElement) => void = () => {};
   onProjectionChange: (p: Projection) => void = () => {};
   /** Касание двумя (отмена) или тремя (повтор) пальцами */
   onGesture: (g: "undo" | "redo") => void = () => {};
@@ -1507,8 +1509,39 @@ export class Viewport {
         el.dataset.editable = String(dim.editable);
         if (dim.editable) {
           const node = el;
-          el.addEventListener("pointerdown", (e) => e.stopPropagation());
-          el.addEventListener("click", () => this.onDimEdit(dim.id, node));
+          // Касание — изменить значение, удержание (или правая кнопка) — меню размера
+          let timer = 0;
+          let longDone = false;
+          let start: [number, number] = [0, 0];
+          const cancel = () => clearTimeout(timer);
+          el.addEventListener("pointerdown", (e) => {
+            e.stopPropagation();
+            if (e.button !== 0) return;
+            longDone = false;
+            start = [e.clientX, e.clientY];
+            cancel();
+            timer = window.setTimeout(() => {
+              longDone = true;
+              navigator.vibrate?.(15);
+              this.onDimMenu(dim.id, node);
+            }, LONG_PRESS_MS);
+          });
+          el.addEventListener("pointermove", (e) => {
+            if (Math.hypot(e.clientX - start[0], e.clientY - start[1]) > LONG_PRESS_MOVE) cancel();
+          });
+          el.addEventListener("pointerup", cancel);
+          el.addEventListener("pointercancel", cancel);
+          el.addEventListener("pointerleave", cancel);
+          el.addEventListener("contextmenu", (e) => {
+            e.preventDefault();
+            cancel();
+            if (!longDone) this.onDimMenu(dim.id, node);
+            longDone = true;
+          });
+          el.addEventListener("click", () => {
+            if (longDone) return void (longDone = false);
+            this.onDimEdit(dim.id, node);
+          });
         }
         this.dimLayer.append(el);
         this.dimEls.set(dim.id, el);

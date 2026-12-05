@@ -1241,6 +1241,33 @@ view.onDimEdit = (id, label) => {
   input.addEventListener("blur", () => finish(true));
 };
 
+/** Удержание подписи размера — меню: изменить или удалить */
+view.onDimMenu = (id, label) => {
+  const d = draft;
+  if (!d) return;
+  const [key, part] = id.split(":");
+  const k = Number(part);
+  const list = key === "con" ? d.constraints : key === "ref" ? d.refDims : null;
+  if (!list || !list[k]) return;
+  showMenu(label, [
+    ["✎ Изменить значение", () => view.onDimEdit(id, label)],
+    [
+      "🗑 Удалить размер",
+      () => {
+        if (draft !== d || !list[k]) return;
+        keepStep(d);
+        list.splice(k, 1);
+        if (key === "ref") applyRefDims(d);
+        haptic("tick");
+        toast("Размер удалён");
+        renderProps();
+        drawDraft();
+      },
+      "danger",
+    ],
+  ]);
+};
+
 /** Размер элемента (длина отрезка или диаметр окружности) — связь со значением */
 function addDim(d: Draft, ent: EntRef): number {
   const kind: ConstraintKind = ent.t === "line" ? "length" : "diameter";
@@ -2124,7 +2151,7 @@ function applyShell() {
 }
 
 // ---------- вспомогательные плоскости ----------
-type PlaneMethod = "offset" | "angle" | "points";
+type PlaneMethod = "offset" | "angle" | "points" | "point";
 const planeTool = {
   method: "offset" as PlaneMethod,
   /** XY / XZ / YZ, "p:<id>" — своя плоскость, "face" — грань тела */
@@ -2135,6 +2162,8 @@ const planeTool = {
   axis: "x" as "x" | "y" | "edge",
   edge: null as [Vec3, Vec3] | null,
   pts: [] as Vec3[],
+  /** Точка, через которую проходит плоскость (способ «Через точку») */
+  through: null as Vec3 | null,
 };
 
 function beginPlane() {
@@ -2145,6 +2174,7 @@ function beginPlane() {
   sub = null;
   selPlane = null;
   planeTool.pts = [];
+  planeTool.through = null;
   refresh();
 }
 
@@ -2169,6 +2199,13 @@ function computePlane(): SketchPlane | null {
   const base = basePlane();
   if (!base) return null;
   if (t.method === "offset") return offsetPlane(base, t.dist);
+  if (t.method === "point") {
+    if (!t.through) return null;
+    const n = base.normal;
+    const p = t.through;
+    const o = base.origin;
+    return offsetPlane(base, (p[0] - o[0]) * n[0] + (p[1] - o[1]) * n[1] + (p[2] - o[2]) * n[2]);
+  }
   if (t.axis === "edge") {
     if (!t.edge) return null;
     const [a, b] = t.edge;
@@ -2181,6 +2218,8 @@ function computePlane(): SketchPlane | null {
 function planeToolPickMode(): PickMode {
   const t = planeTool;
   if (t.method === "points") return "vertex";
+  // Через точку: сначала вершина, потом (по желанию) грань — базовая плоскость
+  if (t.method === "point") return t.through ? "face" : "vertex";
   if (t.method === "angle" && t.axis === "edge") return "edge";
   return "face";
 }
@@ -2214,6 +2253,11 @@ function planeToolTap(pick: Pick) {
   if (t.method === "points") {
     if (pick?.kind !== "vertex") return toast("Коснитесь вершины тела (угла)");
     t.pts = t.pts.length >= 3 ? [pick.at] : [...t.pts, pick.at];
+    return refresh();
+  }
+  if (t.method === "point" && !t.through) {
+    if (pick?.kind !== "vertex") return toast("Коснитесь вершины тела (угла)");
+    t.through = pick.at;
     return refresh();
   }
   if (t.method === "angle" && t.axis === "edge") {
@@ -2256,11 +2300,12 @@ function renderPlaneTool(root: HTMLElement) {
   root.append(
     el("h3", { textContent: "Новая плоскость" }),
     segmented(
-      [["offset", "Смещение"], ["angle", "Под углом"], ["points", "3 точки"]],
+      [["offset", "Смещение"], ["angle", "Под углом"], ["point", "Через точку"], ["points", "3 точки"]],
       t.method,
       (v) => {
         t.method = v as PlaneMethod;
         t.pts = [];
+        t.through = null;
         refresh();
       },
     ),
@@ -2296,6 +2341,20 @@ function renderPlaneTool(root: HTMLElement) {
       }),
     );
     if (t.axis === "edge") root.append(el("p", { className: "hint", textContent: t.edge ? "Ребро выбрано. Можно коснуться другого." : "Коснитесь прямого ребра тела — оно станет осью." }));
+  }
+  if (t.method === "point") {
+    const p = t.through;
+    root.append(el("p", { className: "hint", textContent: p ? `Точка: ${p.map((v) => fmt(v)).join("; ")}. Плоскость пройдёт через неё параллельно выбранной.` : "Коснитесь вершины тела — через неё пройдёт плоскость." }));
+    if (p)
+      root.append(
+        buttonRow([
+          "Другая точка",
+          () => {
+            t.through = null;
+            refresh();
+          },
+        ]),
+      );
   }
   if (t.method === "points") {
     root.append(el("p", { className: "hint", textContent: `Коснитесь трёх вершин тел. Выбрано: ${t.pts.length} из 3.` }));
