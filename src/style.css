@@ -493,7 +493,7 @@ button.primary:active { box-shadow: inset 3px 3px 7px rgba(0,0,0,.3); }
 
 /* ---------- своя цифровая клавиатура ---------- */
 .numpad {
-  position: fixed; z-index: 60;
+  position: fixed; z-index: 75;
   width: 272px;
   padding: 10px;
   border-radius: var(--r-lg);
@@ -708,14 +708,61 @@ details.sect[open] > :not(summary) { animation: sect-in .22s ease; }
 @media (max-width: 900px) { #op-panel { right: 12px; top: 150px; } }
 
 /* ---------- чертёж ---------- */
-/* Инструменты модели не нужны — место отдаём листу */
-#app.drawing { grid-template-columns: 1fr 300px; grid-template-areas: "top top" "view panel"; }
-#app.drawing.left-hand { grid-template-columns: 300px 1fr; grid-template-areas: "top top" "panel view"; }
-#app.drawing.panel-collapsed { grid-template-columns: 1fr; grid-template-areas: "top" "view"; }
+/* Слева — свои инструменты, справа — свойства выбранного */
+#drawbar { display: none; }
+#app.drawing { grid-template-columns: 92px 1fr 290px; }
+#app.drawing.left-hand { grid-template-columns: 290px 1fr 92px; }
+#app.drawing.panel-collapsed { grid-template-columns: 92px 1fr 0; }
+#app.drawing.left-hand.panel-collapsed { grid-template-columns: 0 1fr 92px; }
 #app.drawing #toolbar, #app.drawing .viewcube { display: none; }
-@media (max-width: 820px) {
-  #app.drawing, #app.drawing.left-hand { grid-template-columns: 1fr; grid-template-areas: "top" "view" "panel"; }
+#app.drawing #drawbar {
+  grid-area: tools;
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 8px;
+  border-radius: var(--r-lg);
+  box-shadow: var(--raised);
+  overflow-y: auto; scrollbar-width: none;
 }
+#drawbar button, .rail-more button {
+  flex: 1 1 0; min-height: 44px; max-height: 66px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 2px; font-size: 11px;
+}
+#drawbar button { box-shadow: none; }
+#drawbar button.on { background: var(--accent); color: var(--accent-text); box-shadow: var(--raised-sm); }
+#drawbar .ico, .rail-more .ico { font-size: 19px; line-height: 1.1; }
+#drawbar hr { width: 70%; margin: 2px auto; border: 0; border-top: 1px solid var(--muted); opacity: .35; flex: none; }
+@media (max-width: 820px) {
+  #app.drawing, #app.drawing.left-hand { grid-template-columns: 76px 1fr; }
+}
+.popover {
+  position: fixed; z-index: 50; width: 280px; padding: 12px;
+  border-radius: var(--r-lg); background: var(--bg); box-shadow: var(--raised);
+}
+.popover:has(.rail-more) { width: auto; }
+.rail-more { display: grid; grid-template-columns: repeat(2, 76px); gap: 8px; }
+.rail-more button { height: 60px; }
+#draw-hint {
+  position: absolute; z-index: 5; top: 12px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: calc(100% - 24px);
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 6px 6px 16px; min-height: 44px;
+  border-radius: 22px; background: var(--bg); box-shadow: 0 3px 12px rgba(0, 0, 0, .28);
+  font-size: 14px; pointer-events: none;
+}
+#draw-hint span { padding-right: 10px; }
+#draw-hint button { pointer-events: auto; flex: none; height: 36px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 600; background: var(--accent); color: var(--accent-text); box-shadow: none; }
+#draw-hint button + button { background: var(--bg); color: var(--text); box-shadow: var(--raised-sm); }
+#draw-hint.warn span { color: var(--danger); }
+#draw-start {
+  position: absolute; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  padding: 24px 28px; border-radius: var(--r-lg); background: var(--bg); box-shadow: 0 4px 18px rgba(0, 0, 0, .28); text-align: center;
+}
+#draw-start h2 { margin: 0 0 16px; font-size: 18px; }
+#draw-start .empty-actions { grid-template-columns: repeat(2, 130px); }
+.dim-label.ghost { background: #e7f0ff; color: #1d4fb8; box-shadow: 0 0 0 1px #9cc0f8; }
+#app.drawing .ctxbar { box-shadow: 0 3px 14px rgba(0, 0, 0, .3); }
+.draw-title { margin: 12px 2px 4px !important; }
 .swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin: 10px 0; }
 .swatches button, .swatches .custom {
   position: relative; aspect-ratio: 1; min-width: 0; padding: 0;
@@ -734,5 +781,3 @@ details.sect[open] > :not(summary) { animation: sect-in .22s ease; }
 .field input[type="range"] { padding: 0; box-shadow: none; background: none; accent-color: var(--accent); }
 .check { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 14px; cursor: pointer; }
 .check input { width: 20px; height: 20px; accent-color: var(--accent); }
-/* Высота не меняется при выборе фигуры — кнопки не выскакивают из-под пера */
-.hint.two-lines { min-height: 2.9em; }

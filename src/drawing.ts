@@ -167,7 +167,8 @@ export function inImage(im: RefImage, q: V2): boolean {
   return Math.abs(x) <= im.w / 2 && Math.abs(y) <= im.h / 2;
 }
 
-function imageCorners(im: RefImage): V2[] {
+/** Углы изображения против часовой стрелки, с учётом поворота */
+export function imageCorners(im: RefImage): V2[] {
   const a = (im.rot * Math.PI) / 180;
   return [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([sx, sy]) => {
     const [x, y] = [(sx * im.w) / 2, (sy * im.h) / 2];

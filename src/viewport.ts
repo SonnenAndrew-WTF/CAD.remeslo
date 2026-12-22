@@ -56,7 +56,11 @@ export interface SubSelection {
 }
 
 /** Размер в эскизе: линейный (между точками a и b) или диаметр окружности */
-export type Dim =
+export type Dim = DimShape & {
+  /** Подсказка размера у выбранной фигуры: касание превращает её в настоящий размер */
+  ghost?: boolean;
+};
+type DimShape =
   | { id: string; kind: "linear"; a: V2; b: V2; side: 1 | -1; text: string; editable: boolean; offset?: number }
   | { id: string; kind: "diameter"; c: V2; r: number; text: string; editable: boolean }
   /** Угловой размер: дуга с центром c от угла a0 на sw (радианы, со знаком); r — радиус в px */
@@ -215,6 +219,8 @@ export class Viewport {
   hoverFilter: ((bodyId: number, faceId: number) => boolean) | null = null;
   /** Привязка к сетке: в эскизе и при перемещении манипулятором */
   gridSnap = true;
+  /** Обводка фото: числа круглые, но шаг мельче сетки — контур не «перескакивает» */
+  fineSnap = false;
   /** Заблокированные тела обычно не выбираются; для выбора плоскости эскиза — можно */
   lockedPickable = false;
   /** Выделение рамкой: один палец/ЛКМ рисует прямоугольник вместо вращения */
@@ -1425,6 +1431,9 @@ export class Viewport {
           blending: THREE.CustomBlending,
           blendSrc: THREE.SrcAlphaFactor,
           blendDst: THREE.OneMinusSrcAlphaFactor,
+          // Альфа холста остаётся 1: иначе сквозь фото просвечивал бы фон страницы
+          blendSrcAlpha: THREE.ZeroFactor,
+          blendDstAlpha: THREE.OneFactor,
         });
         it = { src: im.src, mesh: new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat) };
         this.images.set(im.id, it);
@@ -1576,7 +1585,7 @@ export class Viewport {
     if (best) p = [...(best as V2)];
     else {
       // Без привязки к сетке — точность 0.01 мм, чтобы не тащить «шум» float
-      const s = this.gridSnap ? this.snapStep() : 0.01;
+      const s = this.gridSnap ? this.snapStep() * (this.fineSnap ? 0.2 : 1) : 0.01;
       p = [Math.round(p[0] / s) * s, Math.round(p[1] / s) * s].map((v) => +v.toFixed(4)) as V2;
     }
     this.onSketch(type, p, !!best, raw, bestKind);
@@ -1682,12 +1691,15 @@ export class Viewport {
     }
 
     // Размерные линии: выносные линии, размерная линия с засечками, подпись по центру
-    const seg: number[] = [];
+    const solid: number[] = [];
+    const ghost: number[] = [];
+    let seg = solid;
     const line = (a: V2, b: V2) => seg.push(a[0], a[1], 0, b[0], b[1], 0);
     const labels: { at: V2; dim: Dim }[] = [];
     const over = 5 / ppu;
     const tick = 5 / ppu;
     for (const d of v.dims ?? []) {
+      seg = d.ghost ? ghost : solid;
       if (d.kind === "linear") {
         const len = Math.hypot(d.b[0] - d.a[0], d.b[1] - d.a[1]);
         if (len < 1e-9) continue;
@@ -1722,10 +1734,11 @@ export class Viewport {
         labels.push({ at: [d.c[0] + u[0] * (d.r + off), d.c[1] + u[1] * (d.r + off)], dim: d });
       }
     }
-    if (seg.length) {
+    for (const seg of [solid, ghost]) {
+      if (!seg.length) continue;
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.Float32BufferAttribute(seg, 3));
-      const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: this.palette.dim, depthTest: false }));
+      const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: seg === ghost ? 0x7fa8e8 : this.palette.dim, depthTest: false }));
       ls.renderOrder = 3;
       add(ls);
     }
@@ -1793,6 +1806,7 @@ export class Viewport {
         this.dimEls.set(dim.id, el);
       }
       if (el.textContent !== dim.text) el.textContent = dim.text;
+      el.classList.toggle("ghost", !!dim.ghost);
       return { el, at };
     });
     this.updateDimLabels();

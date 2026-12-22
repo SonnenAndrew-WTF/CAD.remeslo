@@ -271,13 +271,20 @@ function modal(build: (box: HTMLDivElement, close: () => void) => void) {
 }
 
 /** Ввод строки (переименование); null — отмена */
-export function uiPrompt(title: string, value: string, okLabel = "Сохранить"): Promise<string | null> {
+export function uiPrompt(title: string, value: string, okLabel = "Сохранить", numeric = false): Promise<string | null> {
   return new Promise((resolve) => {
     modal((box, close) => {
       const h = document.createElement("h3");
       h.textContent = title;
       const input = document.createElement("input");
       input.value = value;
+      if (numeric) {
+        // Число: на планшете — своя клавиатура с выражениями, поле пустое, пример — подсказкой
+        input.dataset.num = "";
+        input.inputMode = touchLike ? "none" : "decimal";
+        input.autocomplete = "off";
+        input.placeholder = "например 1200 или 2.5м";
+      }
       const row = document.createElement("div");
       row.className = "row";
       const cancel = document.createElement("button");
@@ -297,7 +304,8 @@ export function uiPrompt(title: string, value: string, okLabel = "Сохрани
       });
       row.append(cancel, ok);
       box.append(h, input, row);
-      setTimeout(() => {
+      // Сразу после вставки в документ: таймер мог опоздать, и первые цифры терялись
+      queueMicrotask(() => {
         input.focus();
         input.select();
       });

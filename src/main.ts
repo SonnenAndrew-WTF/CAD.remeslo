@@ -30,6 +30,7 @@ import {
   bounds,
   constraintDims,
   drawingToSvg,
+  imageCorners,
   inImage,
   loadImage,
   refDimsOf,
@@ -254,6 +255,9 @@ view.onGesture = (g) => {
     if (g === "undo") {
       stepBack();
       toast("↶ Шаг назад");
+    } else {
+      stepForward();
+      toast("↷ Шаг вперёд");
     }
     return;
   }
@@ -642,7 +646,7 @@ function exportFile(fmt: "stl" | "step") {
 }
 
 // ---------- эскиз ----------
-type Tool = "select" | "line" | "free" | "arc" | "trim" | "pick" | "image" | "calib" | "rect" | "crect" | "circle" | "ellipse" | "slot" | "axis" | "dim" | "constraint";
+type Tool = "select" | "line" | "free" | "arc" | "trim" | "pick" | "calib" | "rect" | "crect" | "circle" | "ellipse" | "slot" | "axis" | "dim" | "constraint";
 /** Авто-связь отрезка ломаной, которая ещё рисуется (i = -1 — эта же ломаная) */
 interface PendCon {
   kind: ConstraintKind;
@@ -685,7 +689,7 @@ interface Draft {
   /** Первая точка размера (инструмент «Размер») */
   dimFirst: HandleRef | null;
   /** Режим панели эскиза: рисование или связи и размеры */
-  panel: "draw" | "rel" | "sheet";
+  panel: "draw" | "rel";
   /** Последний инструмент рисования — к нему возвращается режим «Рисование» */
   lastDraw: Tool;
   /** Отрезок, которому только что поставлен размер: касание другого отрезка — угол между ними */
@@ -702,6 +706,8 @@ interface Draft {
   stroke: V2[] | null;
   /** Снимки черновика для «шага назад»: геометрия, связи и размеры вместе */
   undo: string[];
+  /** Отменённые шаги — «Повторить» вернёт их, пока не сделана новая правка */
+  redo: string[];
   /** Правится чертёж, а не эскиз: стили линий, подложки, лист */
   drawing: DrawingDraft | null;
 }
@@ -713,8 +719,18 @@ interface DrawingDraft {
   style: LineStyle;
   /** Выбранные фигуры (инструмент «Выбор») и их перетаскивание */
   picked: number[];
+  /** Касания добавляют к выбору, а не заменяют его */
+  multi: boolean;
+  /** Только что нарисованная фигура — у неё сразу видны размеры для ввода */
+  fresh: number;
+  /** Рамка выбора */
+  box: { a: V2; b: V2 } | null;
+  /** Растягивание фото за угол */
+  imageScale: { k: number; orig: RefImage; moved: boolean } | null;
+  /** Экран «С чего начнём?» больше не нужен */
+  started: boolean;
   move: { from: V2; orig: Map<number, Profile>; hit: number; moved: boolean } | null;
-  /** Подложка, с которой работаем */
+  /** Выбранная подложка */
   image: number | null;
   imageMove: { from: V2; x: number; y: number; moved: boolean } | null;
   /** Точки калибровки подложки */
@@ -723,7 +739,7 @@ interface DrawingDraft {
 let draft: Draft | null = null;
 
 const TOOLS: { id: Tool; ico: string; label: string; hint: string }[] = [
-  { id: "pick", ico: "➤", label: "Выбор", hint: "Коснитесь линии, чтобы выбрать её (ещё касание — добавить другую или снять выбор). Цвет, толщина и штрих меняются у выбранных; потяните — переместить." },
+  { id: "pick", ico: "➤", label: "Выбор", hint: "" },
   { id: "select", ico: "⬚", label: "Точки", hint: "Тяните точку, чтобы переместить её. Касание точки — выбор: её можно удалить или скруглить угол." },
   { id: "line", ico: "╱", label: "Линия", hint: "Касайтесь точек по очереди. Коснитесь первой точки, чтобы замкнуть контур. Незамкнутые линии сохраняются при смене инструмента. Почти горизонтальный, вертикальный или параллельный отрезок выравнивается сам (значок у отрезка)." },
   { id: "free", ico: "✍", label: "От руки", hint: "Нарисуйте фигуру одним движением — она распознается: линия, ломаная, окружность, эллипс, прямоугольник, треугольник или многоугольник. Концы прилипают к точкам эскиза." },
@@ -786,8 +802,24 @@ function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Pick2D,
     conFirst: null,
     autoCon: getPref("autoCon") !== "0",
     undo: [],
+    redo: [],
     drawing: drawing
-      ? { id: drawing.id, images: drawing.images, scale: drawing.scale, style: savedStyle(), picked: [], move: null, image: drawing.images[0]?.id ?? null, imageMove: null, calib: [] }
+      ? {
+          id: drawing.id,
+          images: drawing.images,
+          scale: drawing.scale,
+          style: savedStyle(),
+          picked: [],
+          multi: false,
+          fresh: -1,
+          box: null,
+          imageScale: null,
+          started: false,
+          move: null,
+          image: null,
+          imageMove: null,
+          calib: [],
+        }
       : null,
     pend: [],
     autoHint: null,
@@ -797,7 +829,8 @@ function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Pick2D,
     ortho: draft?.ortho ?? false,
     bodySnaps: { points: [], kinds: [], lines: [] },
     refLines: view.refLines(),
-    tool: drawing ? "line" : "rect",
+    // Готовый чертёж открывают, чтобы что-то поправить, новый — чтобы рисовать
+    tool: drawing ? (drawing.profiles.length ? "pick" : "line") : "rect",
     start: null,
     pressStarted: false,
     slotLine: null,
@@ -814,26 +847,36 @@ function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Pick2D,
   // Вершины и рёбра тела в плоскости эскиза — для привязки (после sync: тела уже в сцене)
   refresh();
   draft.bodySnaps = view.planeSnaps();
-  status(drawing ? "Чертёж: рисуйте пером, добавьте фото на вкладке «Лист»" : "Эскиз: рисуйте пальцем или стилусом");
-  if (drawing) fitDrawing();
+  status(drawing ? "" : "Эскиз: рисуйте пальцем или стилусом");
+  if (drawing) {
+    renderDrawbar();
+    fitDrawing();
+  }
   drawDraft();
 }
 
 /** Запомнить состояние черновика перед правкой — «шаг назад» вернёт его целиком */
 function keepStep(d: Draft) {
-  // Сами картинки (мегабайты) в снимки не кладём — только их положение
-  const images = d.drawing?.images.map(({ src: _, ...im }) => im);
-  if (d.drawing) d.drawing.images.forEach((im) => imageSrc.set(im.id, im.src));
-  d.undo.push(JSON.stringify({ profiles: d.profiles, constraints: d.constraints, refDims: d.refDims, poly: d.poly, pend: d.pend, images, scale: d.drawing?.scale }));
+  d.undo.push(snapshot(d));
+  d.redo = [];
   if (d.undo.length > 150) d.undo.shift();
   // Чертёж — долгая работа: сохраняется вместе с проектом, не дожидаясь «Готово»
   if (d.drawing) scheduleSave();
+}
+
+function snapshot(d: Draft): string {
+  // Сами картинки (мегабайты) в снимки не кладём — только их положение
+  const images = d.drawing?.images.map(({ src: _, ...im }) => im);
+  if (d.drawing) d.drawing.images.forEach((im) => imageSrc.set(im.id, im.src));
+  return JSON.stringify({ profiles: d.profiles, constraints: d.constraints, refDims: d.refDims, poly: d.poly, pend: d.pend, images, scale: d.drawing?.scale });
 }
 /** Содержимое подложек по id — для «шага назад» */
 const imageSrc = new Map<number, string>();
 
 function restoreSnap(d: Draft, json: string) {
   const st = JSON.parse(json);
+  // Фигуры те же — выделение остаётся; добавились или пропали — номера уже не те
+  if (d.drawing && st.profiles.length !== d.profiles.length) d.drawing.picked = [];
   d.profiles = st.profiles;
   d.constraints = st.constraints;
   d.refDims = st.refDims;
@@ -842,9 +885,9 @@ function restoreSnap(d: Draft, json: string) {
   if (d.drawing) {
     d.drawing.images = st.images.map((im: Omit<RefImage, "src">) => ({ ...im, src: imageSrc.get(im.id)! }));
     d.drawing.scale = st.scale;
-    d.drawing.picked = [];
     d.drawing.calib = [];
-    if (!d.drawing.images.some((im) => im.id === d.drawing!.image)) d.drawing.image = d.drawing.images[0]?.id ?? null;
+    d.drawing.fresh = -1;
+    if (!activeImage(d.drawing)) d.drawing.image = null;
     scheduleSave();
   }
   d.sel = d.dimFirst = d.conFirst = d.drag = null;
@@ -858,6 +901,7 @@ function keepOpenPoly(d: Draft) {
     d.profiles.push(withStyle(d, { kind: "path", pts: d.poly }));
     flushPending(d, d.profiles.length - 1, false);
     autoAttach(d, d.profiles.length - 1);
+    if (d.drawing) d.drawing.fresh = d.profiles.length - 1;
   }
   d.poly = [];
   d.pend = [];
@@ -967,11 +1011,15 @@ function snapFree(d: Draft, q: V2): V2 {
 
 function setTool(t: Tool) {
   const d = draft!;
-  d.panel = t === "constraint" || t === "dim" ? "rel" : t === "image" || t === "calib" ? "sheet" : "draw";
+  d.panel = t === "constraint" || t === "dim" ? "rel" : "draw";
   if (d.drawing) {
-    if (t !== "pick") d.drawing.picked = [];
-    d.drawing.move = d.drawing.imageMove = null;
-    d.drawing.calib = [];
+    const dr = d.drawing;
+    if (t !== "pick") dr.picked = [];
+    if (t !== "pick" && t !== "calib") dr.image = null;
+    dr.move = dr.imageMove = dr.imageScale = dr.box = null;
+    dr.calib = [];
+    dr.fresh = -1;
+    dr.started = true;
   }
   if (d.panel === "draw") d.lastDraw = t;
   if (t !== "line") keepOpenPoly(d);
@@ -989,6 +1037,7 @@ function commitProfile(p: Profile, fromPoly = false) {
   if (!fromPoly) keepStep(d);
   d.profiles.push(withStyle(d, p));
   const i = d.profiles.length - 1;
+  if (d.drawing) d.drawing.fresh = i;
   if (fromPoly) flushPending(d, i, p.kind === "poly");
   autoAttach(d, i);
   haptic("confirm");
@@ -1003,7 +1052,10 @@ function removeProfileAt(i: number) {
   const shift = (r: EntRef) => (r.i > i ? { ...r, i: r.i - 1 } : r);
   d.constraints = d.constraints.filter((c) => c.a.i !== i && c.b.i !== i).map((c) => ({ ...c, a: shift(c.a), b: shift(c.b) }));
   d.sel = d.dimFirst = d.conFirst = null;
-  if (d.drawing) d.drawing.picked = [];
+  if (d.drawing) {
+    d.drawing.picked = [];
+    d.drawing.fresh = -1;
+  }
 }
 
 function deleteSelectedPoint() {
@@ -1128,11 +1180,29 @@ function sketchDims(d: Draft): Dim[] {
           const b = p.pts[(j + 1) % p.pts.length];
           dims.push({ id: `${key}:s${j}`, kind: "linear", a, b, side, text: fmt(dist2(a, b)), editable });
         });
+        break;
+      }
+      case "path":
+      case "axis":
+        segments(p).forEach(([a, b], j) => dims.push({ id: `${key}:s${j}`, kind: "linear", a, b, side: 1, text: fmt(dist2(a, b)), editable }));
+        break;
+      case "arc": {
+        const g = arcGeom(p);
+        if (g) dims.push({ id: `${key}:d`, kind: "diameter", c: g.c, r: g.r, text: `Ø ${fmt(g.r * 2)}`, editable });
       }
     }
   };
   // Размеры готовых фигур не показываем — только нанесённые инструментом «Размер» (это связи)
   dims.push(...constraintDims(d.profiles, d.constraints), ...refDimsOf(d.profiles, d.refDims));
+  // У выбранной или только что нарисованной фигуры видны все её размеры: коснитесь числа и введите своё
+  const gi = ghostShape(d);
+  if (gi >= 0) {
+    const from = dims.length;
+    add(d.profiles[gi], "sel", true);
+    const extra = dims.splice(from).filter((x) => !hasOwnDim(d, gi, x.id.split(":")[1]));
+    // У длинной обводки десятки отрезков — подсказки закрыли бы чертёж
+    if (extra.length <= 8) dims.push(...extra.map((x) => ({ ...x, ghost: true })));
+  }
   const pend = pendingProfile(d);
   if (pend) add(pend, "pending", false);
   const chain = d.cursor && d.poly.length ? [...d.poly, d.cursor] : d.poly;
@@ -1158,6 +1228,27 @@ function sketchDims(d: Draft): Dim[] {
     }
   });
   return dims;
+}
+
+/** Фигура, у которой показываем размеры-подсказки: выбранная одна или последняя нарисованная */
+function ghostShape(d: Draft): number {
+  const dr = d.drawing;
+  if (!dr || d.drag || dr.move?.moved || dr.box || d.poly.length || d.start || d.slotLine) return -1;
+  const i = dr.picked.length === 1 ? dr.picked[0] : dr.picked.length ? -1 : dr.fresh;
+  return d.profiles[i] ? i : -1;
+}
+
+/** Часть фигуры («w», «h», «s2», «d») как элемент связи; null — у эллипса и паза таких связей нет */
+function partEntity(p: Profile, i: number, part: string): EntRef | null {
+  if (part.startsWith("s")) return { i, e: Number(part.slice(1)), t: "line" };
+  if (p.kind === "rect") return { i, e: part === "w" ? 0 : 3, t: "line" };
+  return p.kind === "circle" || p.kind === "arc" ? { i, e: 0, t: "circle" } : null;
+}
+
+function hasOwnDim(d: Draft, i: number, part: string): boolean {
+  const p = d.profiles[i];
+  const ent = partEntity(p, i, part);
+  return !!ent && d.constraints.some((c) => (c.kind === "length" || c.kind === "diameter") && c.a.i === i && (p.kind === "rect" ? c.a.e % 2 === ent.e % 2 : c.a.e === ent.e));
 }
 
 /** Текущее значение размера и функция, строящая профиль с новым значением */
@@ -1235,7 +1326,23 @@ view.onDimEdit = (id, label) => {
   let value: number;
   let allowZero = false;
   let commit: (v: number | null) => void;
-  if (key === "con") {
+  if (key === "sel") {
+    const i = ghostShape(d);
+    const p = d.profiles[i];
+    if (!p) return;
+    const ent = partEntity(p, i, part);
+    const t = ent ? null : dimTarget(p, part);
+    const now = ent ? (ent.t === "line" ? dist2(...lineOf(d.profiles, ent)) : (p.kind === "arc" ? (arcGeom(p)?.r ?? 0) : p.kind === "circle" ? p.r : 0) * 2) : t?.value;
+    if (!now) return;
+    value = now;
+    commit = (v) => {
+      if (v === null) return;
+      keepStep(d);
+      if (ent) d.constraints.push({ kind: ent.t === "line" ? "length" : "diameter", a: ent, b: ent, v });
+      else d.profiles[i] = t!.apply(v);
+      haptic("confirm");
+    };
+  } else if (key === "con") {
     const c = d.constraints[k];
     if (!c) return;
     value = c.v ?? 0;
@@ -1277,7 +1384,7 @@ view.onDimEdit = (id, label) => {
     if (ok) {
       if (!input.value.trim()) {
         commit(null);
-        toast("Размер удалён");
+        if (key !== "sel") toast("Размер удалён");
       } else {
         const v = evalExpr(input.value) ?? NaN;
         if (allowZero ? v >= 0 : v > 0) commit(v);
@@ -1431,6 +1538,8 @@ function drawDraft() {
     open.push(isClosed(pend) ? [...pts, pts[0]] : pts);
   }
   const showHandles = d.tool === "select" || d.tool === "dim" || d.tool === "constraint";
+  // «Выбор» на чертеже показывает точки только у выбранных фигур
+  const dots = showHandles ? d.profiles.flatMap((p) => handles(p)) : (d.drawing?.picked ?? []).flatMap((i) => handles(d.profiles[i]));
   const hl = [d.sel, d.dimFirst].filter(Boolean).map((r) => handles(d.profiles[r!.i])[r!.h]);
   // Первый выбранный элемент связи подсвечиваем
   const cf = d.conFirst;
@@ -1449,6 +1558,17 @@ function drawDraft() {
   const dr = d.drawing;
   if (dr) {
     view.setImages(dr.images);
+    view.fineSnap = dr.images.some((x) => !x.hidden);
+    const im = activeImage(dr);
+    if (im && d.tool === "pick") {
+      const c = imageCorners(im);
+      open.push([...c, c[0]]);
+      dots.push(...c);
+    }
+    if (dr.box) {
+      const [[x0, y0], [x1, y1]] = [dr.box.a, dr.box.b];
+      open.push([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]);
+    }
     if (dr.calib.length) {
       hl.push(...dr.calib);
       if (d.cursor) open.push([dr.calib[0], dr.calib[1] ?? d.cursor]);
@@ -1458,10 +1578,10 @@ function drawDraft() {
   view.setDraft({
     closed: d.profiles,
     open,
-    marker: d.cursor,
+    marker: d.tool === "pick" ? null : d.cursor,
     markerHot: d.cursorHot,
     dims: sketchDims(d),
-    handles: showHandles ? d.profiles.flatMap((p) => handles(p)) : [],
+    handles: dots,
     selected: hl,
     refLines: d.tool === "dim" ? d.refLines : [],
     hover: d.hoverEnt ?? undefined,
@@ -1482,6 +1602,10 @@ function drawDraft() {
     ["начало координат", ...typed.map((t) => SNAP_NAMES[t.k]), ...d.poly.map(() => "точка линии"), ...d.bodySnaps.kinds],
     [...snapFrom.flatMap(segments), ...curveSegs, ...d.bodySnaps.lines],
   );
+
+  updateDrawingUi(d);
+  $<HTMLButtonElement>('[data-cmd="undo"]').disabled = !d.undo.length && !d.poly.length && !d.start && !d.slotLine;
+  $<HTMLButtonElement>('[data-cmd="redo"]').disabled = !d.redo.length;
 
   // Живые размеры в строке состояния
   const autoName: Record<string, string> = { horizontal: "горизонтально", vertical: "вертикально", parallel: "параллельно", perpendicular: "перпендикулярно" };
@@ -1551,6 +1675,18 @@ view.onSketch = (type, p0, hot, raw, snap) => {
   lastSnapKey = snapKey;
   d.snapKind = snap;
   d.hoverEnt = type === "hover" || type === "move" ? (d.drag ? null : entityUnder(d, raw)) : null;
+  const pickHandle = d.drawing && d.tool === "pick" ? handleOfPicked(d, d.drawing, raw) : null;
+  if (d.drawing) {
+    if (type === "down") {
+      d.drawing.started = true;
+      d.drawing.fresh = -1;
+    }
+    if (d.tool === "pick" && d.hoverEnt) {
+      const i = profileNear(d, raw);
+      const o = i < 0 ? [] : outline(d.profiles[i]);
+      d.hoverEnt = pickHandle || i < 0 ? null : { pts: [], lines: [isClosed(d.profiles[i]) ? [...o, o[0]] : o] };
+    }
+  }
   if (type === "cancel") {
     if (d.drawing) cancelDrawingMove(d, d.drawing);
     if (d.drag) d.profiles[d.drag.i] = d.drag.orig;
@@ -1558,9 +1694,9 @@ view.onSketch = (type, p0, hot, raw, snap) => {
     d.stroke = null;
     d.start = null;
     d.pressStarted = false;
-  } else if (d.tool === "select") {
+  } else if (d.tool === "select" || (d.tool === "pick" && (d.drag || (type === "down" && pickHandle)))) {
     if (type === "down") {
-      const hit = nearestHandle(d, raw);
+      const hit = pickHandle ?? nearestHandle(d, raw);
       d.sel = hit;
       if (hit && isFixedPoint(d, hit)) {
         d.drag = null;
@@ -1580,8 +1716,8 @@ view.onSketch = (type, p0, hot, raw, snap) => {
       d.drag = null;
       renderProps();
     }
-  } else if (d.drawing && (d.tool === "pick" || d.tool === "image" || d.tool === "calib")) {
-    drawingPointer(d, d.drawing, type, p, raw);
+  } else if (d.drawing && (d.tool === "pick" || d.tool === "calib")) {
+    drawingPointer(d, d.drawing, type, raw);
   } else if (d.tool === "free") {
     const unit = 1 / view.pxPerUnit();
     if (type === "down") d.stroke = [raw];
@@ -1642,6 +1778,10 @@ view.onSketch = (type, p0, hot, raw, snap) => {
         keepStep(d);
         if (auto && last) d.pend.push({ kind: auto.kind, seg: d.poly.length - 1, ref: auto.ref });
         d.poly.push(p);
+      } else if (d.poly.length >= 2) {
+        // Ещё одно касание последней точки — линия закончена
+        keepOpenPoly(d);
+        haptic("confirm");
       }
     }
   } else if ((d.tool === "slot" || d.tool === "arc") && d.slotLine) {
@@ -1753,11 +1893,32 @@ function stepBack() {
   if (!d) return;
   if (d.slotLine) d.slotLine = null;
   else if (d.start) d.start = null;
-  else if (d.undo.length) restoreSnap(d, d.undo.pop()!);
+  else if (d.undo.length) {
+    d.redo.push(snapshot(d));
+    restoreSnap(d, d.undo.pop()!);
+  }
   else if (d.poly.length) {
     d.poly.pop();
     d.pend = d.pend.filter((pc) => pc.seg < d.poly.length - 1);
   } else return toast("Нечего отменять");
+  renderProps();
+  drawDraft();
+}
+
+function stepForward() {
+  const d = draft;
+  if (!d) return;
+  if (!d.redo.length) return toast("Нечего повторять");
+  d.undo.push(snapshot(d));
+  restoreSnap(d, d.redo.pop()!);
+  renderProps();
+  drawDraft();
+}
+
+function endLine() {
+  const d = draft;
+  if (!d) return;
+  keepOpenPoly(d);
   renderProps();
   drawDraft();
 }
@@ -1821,6 +1982,10 @@ async function cancelSketch() {
 function exitSketchMode() {
   mode = "normal";
   draft = null;
+  ctxBelow = null;
+  view.fineSnap = false;
+  closePopover();
+  for (const id of ["#draw-hint", "#draw-start"]) $(id).style.display = "none";
   view.exitSketch();
   status("");
 }
@@ -1924,6 +2089,18 @@ function profileNear(d: Draft, raw: V2, px = 16): number {
   return best;
 }
 
+/** Точка выбранной фигуры под пером: за неё тянут, меняя форму */
+function handleOfPicked(d: Draft, dr: DrawingDraft, raw: V2): HandleRef | null {
+  let best: HandleRef | null = null;
+  let bestD = 18 / view.pxPerUnit();
+  for (const i of dr.picked)
+    handles(d.profiles[i]).forEach((q, h) => {
+      const dd = dist2(q, raw);
+      if (dd < bestD) [best, bestD] = [{ i, h }, dd];
+    });
+  return best;
+}
+
 const activeImage = (dr: DrawingDraft) => dr.images.find((im) => im.id === dr.image);
 function patchImage(dr: DrawingDraft, id: number, patch: Partial<RefImage>) {
   dr.images = dr.images.map((im) => (im.id === id ? { ...im, ...patch } : im));
@@ -1933,53 +2110,85 @@ function cancelDrawingMove(d: Draft, dr: DrawingDraft) {
   dr.move?.orig.forEach((p, i) => (d.profiles[i] = p));
   const im = activeImage(dr);
   if (dr.imageMove && im) patchImage(dr, im.id, { x: dr.imageMove.x, y: dr.imageMove.y });
-  if (dr.move?.moved || dr.imageMove?.moved) d.undo.pop();
-  dr.move = dr.imageMove = null;
+  if (dr.imageScale) patchImage(dr, dr.imageScale.orig.id, dr.imageScale.orig);
+  if (dr.move?.moved || dr.imageMove?.moved || dr.imageScale?.moved) d.undo.pop();
+  dr.move = dr.imageMove = dr.imageScale = dr.box = null;
 }
 
-/** Инструменты, которых нет в эскизе: выбор фигур, перенос подложки, её калибровка */
-function drawingPointer(d: Draft, dr: DrawingDraft, type: string, p: V2, raw: V2) {
+/**
+ * «Выбор» делает то, на что указывает перо: линия — выбрать или передвинуть, точка выбранной
+ * фигуры — изменить форму (в onSketch), фото — выбрать, передвинуть, растянуть за угол,
+ * пустое место — рамка. И калибровка фото
+ */
+function drawingPointer(d: Draft, dr: DrawingDraft, type: string, raw: V2) {
   const slop = 6 / view.pxPerUnit();
-  if (d.tool === "pick") {
-    if (type === "down") {
-      const hit = profileNear(d, raw);
-      const set = hit < 0 ? [] : dr.picked.includes(hit) ? dr.picked : [hit];
+  if (d.tool === "calib") {
+    if (type !== "up") return;
+    dr.calib.push(raw);
+    if (dr.calib.length === 2) finishCalib(d, dr);
+    return;
+  }
+  if (type === "down") {
+    const im = activeImage(dr);
+    const corner = im && !im.hidden ? imageCorners(im).findIndex((q) => dist2(q, raw) < 18 / view.pxPerUnit()) : -1;
+    const hit = profileNear(d, raw);
+    if (corner >= 0) dr.imageScale = { k: corner, orig: im!, moved: false };
+    else if (hit >= 0) {
+      const set = dr.picked.includes(hit) ? dr.picked : [hit];
       dr.move = { from: raw, hit, moved: false, orig: new Map(set.map((i) => [i, d.profiles[i]])) };
-    } else if (type === "move" && dr.move && dr.move.hit >= 0) {
+    } else if (im && !im.hidden && inImage(im, raw)) dr.imageMove = { from: raw, x: im.x, y: im.y, moved: false };
+    else dr.box = { a: raw, b: raw };
+  } else if (type === "move") {
+    if (dr.move) {
       const m = dr.move;
       if (!m.moved && dist2(raw, m.from) < slop) return;
       if (!m.moved) {
         keepStep(d);
         m.moved = true;
         if (!dr.picked.includes(m.hit)) dr.picked = [m.hit];
+        dr.image = d.sel = null;
       }
       const s = view.gridSnap ? view.snapStep() : 0.01;
       const [dx, dy] = [0, 1].map((k) => Math.round((raw[k] - m.from[k]) / s) * s);
       m.orig.forEach((q, i) => (d.profiles[i] = translateProfile(q, dx, dy)));
-    } else if (type === "up" && dr.move) {
-      const { hit, moved } = dr.move;
-      dr.move = null;
-      if (moved) return;
-      dr.picked = hit < 0 ? [] : dr.picked.includes(hit) ? dr.picked.filter((i) => i !== hit) : [...dr.picked, hit];
-      if (hit >= 0) haptic("tick");
-    }
-  } else if (d.tool === "image") {
-    if (type === "down") {
-      const im = [...dr.images].reverse().find((x) => !x.hidden && inImage(x, raw));
-      if (!im) return;
-      dr.image = im.id;
-      dr.imageMove = { from: raw, x: im.x, y: im.y, moved: false };
-    } else if (type === "move" && dr.imageMove) {
+    } else if (dr.imageMove) {
       const m = dr.imageMove;
       if (!m.moved && dist2(raw, m.from) < slop) return;
       if (!m.moved) keepStep(d);
       m.moved = true;
       patchImage(dr, dr.image!, { x: m.x + raw[0] - m.from[0], y: m.y + raw[1] - m.from[1] });
-    } else if (type === "up") dr.imageMove = null;
+    } else if (dr.imageScale) {
+      // Противоположный угол на месте, пропорции сохраняются
+      const { k, orig } = dr.imageScale;
+      const c = imageCorners(orig);
+      const o = c[(k + 2) % 4];
+      const f = Math.max(0.01, dist2(raw, o) / dist2(c[k], o));
+      if (!dr.imageScale.moved) keepStep(d);
+      dr.imageScale.moved = true;
+      patchImage(dr, orig.id, { w: orig.w * f, h: orig.h * f, x: o[0] + (orig.x - o[0]) * f, y: o[1] + (orig.y - o[1]) * f });
+    } else if (dr.box) dr.box = { a: dr.box.a, b: raw };
   } else if (type === "up") {
-    dr.calib.push(raw);
-    if (dr.calib.length === 2) finishCalib(d, dr);
-    else status("Коснитесь второй точки — на другом конце известного размера");
+    const { move, imageMove, imageScale, box } = dr;
+    dr.move = dr.imageMove = dr.imageScale = dr.box = null;
+    if (move?.moved || imageMove?.moved || imageScale?.moved) return;
+    d.sel = null;
+    if (move) {
+      dr.image = null;
+      dr.picked = !dr.multi ? [move.hit] : dr.picked.includes(move.hit) ? dr.picked.filter((i) => i !== move.hit) : [...dr.picked, move.hit];
+      return haptic("tick");
+    }
+    if (box && dist2(box.a, box.b) > slop) {
+      const [x0, x1] = [box.a[0], box.b[0]].sort((a, b) => a - b);
+      const [y0, y1] = [box.a[1], box.b[1]].sort((a, b) => a - b);
+      const inside = d.profiles.flatMap((p, i) => (outline(p).every(([x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1) ? [i] : []));
+      dr.picked = dr.multi ? [...new Set([...dr.picked, ...inside])] : inside;
+      dr.image = null;
+      if (!inside.length) toast("Рамка выбирает фигуры, которые вошли в неё целиком");
+      return;
+    }
+    if (dr.multi && dr.picked.length) return;
+    dr.picked = [];
+    dr.image = [...dr.images].reverse().find((im) => !im.hidden && inImage(im, raw))?.id ?? null;
   }
 }
 
@@ -1987,7 +2196,7 @@ function drawingPointer(d: Draft, dr: DrawingDraft, type: string, p: V2, raw: V2
 async function finishCalib(d: Draft, dr: DrawingDraft) {
   const [a, b] = dr.calib;
   const len = dist2(a, b);
-  const answer = len > 1e-6 ? await uiPrompt("Настоящее расстояние между точками, мм", fmt(len), "Задать масштаб") : null;
+  const answer = len > 1e-6 ? await uiPrompt("Длина этого отрезка в жизни, мм", "", "Задать масштаб", true) : null;
   if (draft !== d) return;
   dr.calib = [];
   const real = answer === null ? null : evalExpr(answer);
@@ -1997,9 +2206,9 @@ async function finishCalib(d: Draft, dr: DrawingDraft) {
     const k = real / len;
     // Первая точка остаётся на месте
     patchImage(dr, im.id, { w: im.w * k, h: im.h * k, x: a[0] + (im.x - a[0]) * k, y: a[1] + (im.y - a[1]) * k });
-    setTool("image");
+    setTool("line");
     fitDrawing();
-    toast(`Масштаб подложки задан: ${fmt(real)} мм`);
+    toast("Масштаб задан — обводите фото, размеры будут настоящими");
     return;
   }
   if (answer !== null) toast("Не понял число — пример: 1200, 2.5м", true);
@@ -2023,8 +2232,8 @@ function addReferenceImage() {
       imageSrc.set(id, src);
       dr.images = [...dr.images, { id, name: f.name.replace(/\.[^.]+$/, ""), src, x: v.x, y: v.y, w: w * k, h: h * k, rot: 0, opacity: 0.6 }];
       dr.image = id;
-      setTool("image");
-      toast("Подложка добавлена. Задайте её масштаб по двум точкам");
+      // Фото без масштаба бесполезно для размеров — сразу предлагаем его задать
+      setTool("calib");
     } catch (err) {
       console.error(err);
       toast("Не удалось прочитать изображение", true);
@@ -2033,23 +2242,56 @@ function addReferenceImage() {
   input.click();
 }
 
-/** Сменить стиль: у выбранных фигур и для следующих линий */
+/** Сменить стиль: у выбранных фигур, а если ничего не выбрано — у следующих линий */
 function setLineStyle(patch: Partial<LineStyle>) {
   const d = draft;
   if (!d?.drawing) return;
   const dr = d.drawing;
-  dr.style = { ...dr.style, ...patch };
-  setPref("lineStyle", JSON.stringify(dr.style));
-  if (dr.picked.length) {
+  if (!dr.picked.length) {
+    dr.style = { ...dr.style, ...patch };
+    setPref("lineStyle", JSON.stringify(dr.style));
+  } else {
     keepStep(d);
     for (const i of dr.picked) d.profiles[i] = { ...d.profiles[i], style: { ...(d.profiles[i].style ?? DEFAULT_STYLE), ...patch } };
   }
+  renderProps();
+  drawDraft();
+  refreshPopover();
+}
+
+/** Копия выбранных фигур рядом, вместе с их размерами и связями между собой */
+function duplicatePicked() {
+  const d = draft;
+  const dr = d?.drawing;
+  if (!d || !dr?.picked.length) return;
+  keepStep(d);
+  const base = d.profiles.length;
+  const map = new Map(dr.picked.map((i, k) => [i, base + k]));
+  const step = view.snapStep() * 2;
+  for (const i of dr.picked) d.profiles.push(translateProfile(d.profiles[i], step, -step));
+  for (const c of [...d.constraints]) {
+    const [a, b] = [map.get(c.a.i), map.get(c.b.i)];
+    if (a !== undefined && b !== undefined && c.kind !== "fix") d.constraints.push({ ...c, a: { ...c.a, i: a }, b: { ...c.b, i: b } });
+  }
+  dr.picked = [...map.values()];
+  d.sel = null;
+  renderProps();
+  drawDraft();
+}
+
+function deleteImage(id: number) {
+  const d = draft;
+  if (!d?.drawing) return;
+  keepStep(d);
+  d.drawing.images = d.drawing.images.filter((x) => x.id !== id);
+  if (d.drawing.image === id) d.drawing.image = null;
   renderProps();
   drawDraft();
 }
 
 function deletePicked() {
   const d = draft;
+  if (d?.drawing?.image != null) return deleteImage(d.drawing.image);
   if (!d?.drawing?.picked.length) return;
   keepStep(d);
   for (const i of [...d.drawing.picked].sort((a, b) => b - a)) removeProfileAt(i);
@@ -2097,104 +2339,352 @@ function renderStyleBox(d: Draft, dr: DrawingDraft): HTMLElement {
     widths.append(b);
   }
   box.append(
-    el("p", { className: "hint two-lines", textContent: dr.picked.length ? `Стиль выбранных линий (${dr.picked.length})` : "Стиль новых линий. Чтобы изменить готовые — «Выбор» и касание линии." }),
     colors,
     widths,
     numberField("Толщина, мм", st.width, (v) => (v > 0 && v <= 20 ? setLineStyle({ width: v }) : (toast("Толщина — от 0 до 20 мм", true), renderProps()))),
     segmented([["solid", "Сплошная"], ["dash", "Штрих"], ["dashdot", "Осевая"]], st.dash, (v) => setLineStyle({ dash: v as LineStyle["dash"] })),
   );
-  if (dr.picked.length) box.append(buttonRow(["Удалить выбранное", deletePicked], ["Снять выбор", () => ((dr.picked = []), renderProps(), drawDraft())]));
   return box;
 }
 
-/** Вкладка «Лист»: подложки, масштаб, экспорт */
-function renderSheetPanel(root: HTMLElement, d: Draft, dr: DrawingDraft) {
-  const imgBox = el("div");
-  imgBox.append(buttonRow(["🖼 Добавить изображение", addReferenceImage]));
-  for (const im of dr.images) {
-    const on = im.id === dr.image;
-    const eye = el("button", { textContent: im.hidden ? "◌" : "👁", title: im.hidden ? "Показать" : "Скрыть" });
+/** Поля выбранного фото */
+function imageCard(d: Draft, dr: DrawingDraft, im: RefImage): HTMLElement {
+  const set = (patch: Partial<RefImage>) => {
+    keepStep(d);
+    patchImage(dr, im.id, patch);
+    renderProps();
+    drawDraft();
+  };
+  const size = (v: number, k: number) => (v > 0 ? set({ w: im.w * k, h: im.h * k }) : (toast("Размер должен быть больше нуля", true), renderProps()));
+  const op = el("input", { type: "range", min: "5", max: "100", value: String(Math.round(im.opacity * 100)) });
+  op.setAttribute("aria-label", "Непрозрачность фото");
+  let kept = false;
+  op.addEventListener("input", () => {
+    // Всё движение ползунка — один шаг отмены
+    if (!kept) keepStep(d);
+    kept = true;
+    patchImage(dr, im.id, { opacity: Number(op.value) / 100 });
+    drawDraft();
+  });
+  op.addEventListener("change", () => (kept = false));
+  return el(
+    "div",
+    {},
+    buttonRow(["⤡ Масштаб по двум точкам", () => setTool("calib")]),
+    el("div", { className: "field" }, el("label", { textContent: "Непрозрачность" }), op),
+    numberField("Ширина, мм", im.w, (v) => size(v, v / im.w)),
+    numberField("Высота, мм", im.h, (v) => size(v, v / im.h)),
+    numberField("Поворот, °", im.rot, (v) => set({ rot: v })),
+  );
+}
+
+/** Панель чертежа: сверху то, что выбрано, ниже — свёрнутые разделы */
+function renderDrawingPanel(root: HTMLElement, d: Draft, dr: DrawingDraft) {
+  const save = (kind: "svg" | "png") => () => {
+    const cur = currentDrawing();
+    if (cur) exportDrawing(cur, kind);
+    else toast("Чертёж пуст — нечего сохранять");
+  };
+  const top = buttonRow(["✓ Готово", finishSketch, "primary"], ["⇩ Файл", () => {}]);
+  const fileBtn = top.lastElementChild as HTMLElement;
+  fileBtn.addEventListener("click", () =>
+    showMenu(fileBtn, [
+      ["Векторный файл SVG", save("svg")],
+      ["Картинка PNG", save("png")],
+      ["Закрыть без сохранения", cancelSketch, "danger"],
+    ]),
+  );
+  root.append(el("div", { className: "sticky-actions" }, top));
+
+  const title = (t: string) => el("h3", { className: "draw-title", textContent: t });
+  const im = activeImage(dr);
+  if (im) root.append(title(`Фото «${im.name}»`), imageCard(d, dr, im));
+  else {
+    const one = dr.picked.length === 1 ? d.profiles[dr.picked[0]] : null;
+    root.append(title(one ? PROFILE_NAMES[one.kind] : dr.picked.length ? `Выбрано фигур: ${dr.picked.length}` : "Новые линии"), renderStyleBox(d, dr));
+    if (d.sel && d.profiles[d.sel.i]) {
+      const box = el("div");
+      renderPointSection(box, d);
+      root.append(box);
+    }
+  }
+
+  const rel = el("div");
+  renderConstraintSection(rel, d);
+  renderDimSection(rel, d);
+  root.append(section("dr-rel", `Связи и размеры (${d.constraints.length + d.refDims.length})`, false, rel));
+
+  const photos = el("div");
+  photos.append(buttonRow(["🖼 Добавить фото", addReferenceImage]));
+  for (const p of dr.images) {
+    const eye = el("button", { textContent: p.hidden ? "◌" : "👁", title: p.hidden ? "Показать" : "Скрыть" });
     eye.addEventListener("click", (e) => {
       e.stopPropagation();
       keepStep(d);
-      patchImage(dr, im.id, { hidden: !im.hidden });
+      patchImage(dr, p.id, { hidden: !p.hidden });
       renderProps();
       drawDraft();
     });
-    const del = el("button", { textContent: "✕", title: "Удалить подложку" });
+    const del = el("button", { textContent: "✕", title: "Удалить фото" });
     del.addEventListener("click", (e) => {
       e.stopPropagation();
-      keepStep(d);
-      dr.images = dr.images.filter((x) => x.id !== im.id);
-      if (on) dr.image = dr.images[0]?.id ?? null;
+      deleteImage(p.id);
+    });
+    const head = el("div", { className: "prof-head" }, el("span", { className: "img-name", textContent: p.name }), eye, del);
+    head.addEventListener("click", () => {
+      setTool("pick");
+      dr.image = p.id;
       renderProps();
       drawDraft();
     });
-    const head = el("div", { className: "prof-head" }, el("span", { className: "img-name", textContent: im.name }), eye, del);
-    head.addEventListener("click", () => {
-      dr.image = im.id;
-      setTool("image");
-    });
-    const card = el("div", { className: `prof${on ? " sel" : ""}` }, head);
-    if (on) {
-      const set = (patch: Partial<RefImage>) => {
-        keepStep(d);
-        patchImage(dr, im.id, patch);
-        renderProps();
-        drawDraft();
-      };
-      const size = (v: number, k: number) => (v > 0 ? set({ w: im.w * k, h: im.h * k }) : (toast("Размер должен быть больше нуля", true), renderProps()));
-      const op = el("input", { type: "range", min: "5", max: "100", value: String(Math.round(im.opacity * 100)) });
-      op.setAttribute("aria-label", "Непрозрачность подложки");
-      let kept = false;
-      op.addEventListener("input", () => {
-        // Всё движение ползунка — один шаг отмены
-        if (!kept) keepStep(d);
-        kept = true;
-        patchImage(dr, im.id, { opacity: Number(op.value) / 100 });
-        drawDraft();
-      });
-      op.addEventListener("change", () => (kept = false));
-      const calib = el("button", { className: d.tool === "calib" ? "primary" : "", textContent: "⤡ Масштаб по двум точкам" });
-      calib.addEventListener("click", () => setTool(d.tool === "calib" ? "image" : "calib"));
-      card.append(
-        el("div", { className: "row" }, calib),
-        el("p", { className: "hint", textContent: d.tool === "calib" ? "Коснитесь двух точек на фото, расстояние между которыми известно, и введите его." : "Тяните фото, чтобы сдвинуть. Рисовать поверх можно на вкладке «Линии» — фото не сдвинется." }),
-        el("div", { className: "field" }, el("label", { textContent: "Непрозрачность" }), op),
-        numberField("Ширина, мм", im.w, (v) => size(v, v / im.w)),
-        numberField("Высота, мм", im.h, (v) => size(v, v / im.h)),
-        numberField("Поворот, °", im.rot, (v) => set({ rot: v })),
-      );
-    }
-    imgBox.append(card);
+    photos.append(el("div", { className: `prof${p.id === dr.image ? " sel" : ""}` }, head));
   }
-  if (!dr.images.length) imgBox.append(el("p", { className: "hint", textContent: "Фото или скан оборудования ляжет под линии. Задайте ему масштаб по известному размеру — и обводите в миллиметрах." }));
-  root.append(section("dr-images", `Подложка (${dr.images.length})`, true, imgBox));
+  root.append(section("dr-photos", `Фото (${dr.images.length})`, false, photos));
 
-  const out = el("div");
   const auto = sheetScale({ profiles: d.profiles, scale: 0 });
   const check = (label: string, pref: string, on: boolean) => {
     const c = el("input", { type: "checkbox", checked: on });
     c.addEventListener("change", () => setPref(pref, c.checked ? "1" : "0"));
     return el("label", { className: "check" }, c, label);
   };
-  const save = (kind: "svg" | "png") => () => {
-    const cur = currentDrawing();
-    if (cur) exportDrawing(cur, kind);
-    else toast("Чертёж пуст — нечего экспортировать");
-  };
-  out.append(
-    selectField("Масштаб листа", [["0", `Авто (${scaleName(auto)})`], ...SCALES.map((x): [string, string] => [String(x), scaleName(x)])], String(dr.scale), (v) => {
+  const sheet = el(
+    "div",
+    {},
+    selectField("Масштаб", [["0", `Авто (${scaleName(auto)})`], ...SCALES.map((x): [string, string] => [String(x), scaleName(x)])], String(dr.scale), (v) => {
       keepStep(d);
       dr.scale = Number(v);
       renderProps();
     }),
-    check("Размеры", "svgDims", getPref("svgDims") !== "0"),
-    check("Подложка", "svgImages", getPref("svgImages") === "1"),
-    buttonRow(["⇩ SVG", save("svg"), "primary"], ["⇩ PNG", save("png")]),
-    el("p", { className: "hint", textContent: "Толщина линий и высота цифр — в миллиметрах листа, от масштаба не зависят. «Авто» подбирает масштаб под A4." }),
+    check("Размеры в файле", "svgDims", getPref("svgDims") !== "0"),
+    check("Фото в файле", "svgImages", getPref("svgImages") === "1"),
+    el("p", { className: "hint", textContent: "Толщина линий и цифры — в миллиметрах листа. «Авто» подбирает масштаб под A4." }),
   );
-  root.append(section("dr-export", "Лист и экспорт", true, out));
+  root.append(section("dr-sheet", "Лист для печати", false, sheet));
+}
+
+// ---------- чертёж: колонка инструментов, подсказка, действия у выделения ----------
+type RailTool = [tool: Tool | "photo", ico: string, label: string];
+const RAIL: RailTool[] = [
+  ["pick", "➤", "Выбор"],
+  ["line", "╱", "Линия"],
+  ["free", "✍", "От руки"],
+  ["rect", "▭", "Прямоуг."],
+  ["circle", "◯", "Круг"],
+  ["arc", "◠", "Дуга"],
+];
+/** Реже нужные фигуры — под кнопкой «Ещё» */
+const RAIL_MORE: RailTool[] = [
+  ["ellipse", "⬭", "Эллипс"],
+  ["slot", "⊂⊃", "Паз"],
+  ["axis", "┆", "Ось"],
+  ["crect", "⊡", "Из центра"],
+];
+const RAIL_EDIT: RailTool[] = [
+  ["dim", "↔", "Размер"],
+  ["trim", "✂", "Обрезка"],
+  ["photo", "🖼", "Фото"],
+];
+
+function railButton([tool, ico, label]: RailTool): HTMLButtonElement {
+  const b = el("button", { title: label }, el("span", { className: "ico", textContent: ico }), el("span", { className: "lbl", textContent: label }));
+  b.dataset.tool = tool;
+  b.addEventListener("click", () => {
+    closePopover();
+    if (tool === "photo") addReferenceImage();
+    else setTool(tool);
+  });
+  return b;
+}
+
+function renderDrawbar() {
+  const more = el("button", { id: "rail-more", title: "Другие фигуры" }, el("span", { className: "ico", textContent: "⋯" }), el("span", { className: "lbl", textContent: "Ещё" }));
+  more.addEventListener("click", () => showPopover(more, () => el("div", { className: "rail-more" }, ...RAIL_MORE.map(railButton)), true));
+  $("#drawbar").replaceChildren(...RAIL.map(railButton), more, el("hr"), ...RAIL_EDIT.map(railButton));
+}
+
+/** Всплывающая карточка у кнопки; содержимое перестраивается после изменений */
+let popover: { box: HTMLElement; build: () => HTMLElement; off: () => void } | null = null;
+function closePopover() {
+  popover?.off();
+  popover?.box.remove();
+  popover = null;
+}
+function refreshPopover() {
+  popover?.box.replaceChildren(popover.build());
+}
+function showPopover(anchor: HTMLElement, build: () => HTMLElement, beside = false) {
+  if (popover) return closePopover();
+  const box = el("div", { className: "popover" }, build());
+  document.body.append(box);
+  const r = anchor.getBoundingClientRect();
+  const [w, h] = [box.offsetWidth, box.offsetHeight];
+  const x = beside ? (r.right + w + 12 < innerWidth ? r.right + 10 : r.left - w - 10) : r.left + r.width / 2 - w / 2;
+  // Вверх, если есть место: под кнопкой обычно сама фигура, её стиль и меняют
+  const y = beside ? r.top : r.top - h - 10 >= 8 ? r.top - h - 10 : r.bottom + 10;
+  box.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`;
+  box.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`;
+  const close = (e: Event) => {
+    const t = e.target as Element;
+    // Цифровая клавиатура открывается из карточки, но живёт отдельно
+    if (!box.contains(t) && !anchor.contains(t) && !t.closest?.(".numpad")) closePopover();
+  };
+  document.addEventListener("pointerdown", close, true);
+  popover = { box, build, off: () => document.removeEventListener("pointerdown", close, true) };
+}
+
+/** Действия с выбранным — прямо над ним */
+function drawingCtxItems(d: Draft, dr: DrawingDraft): CtxItem[] {
+  if (d.tool !== "pick" || d.drag || dr.move?.moved || dr.imageMove?.moved || dr.imageScale || dr.box) return [];
+  const im = activeImage(dr);
+  if (im)
+    return [
+      ["⤡", "Масштаб", () => setTool("calib")],
+      ["╱", "Обвести", () => setTool("line")],
+      ["✕", "Удалить", () => deleteImage(im.id)],
+    ];
+  if (!dr.picked.length) return [];
+  const items: CtxItem[] = [
+    ["◐", "Стиль", (b) => showPopover(b, () => renderStyleBox(d, dr))],
+    ["⎘", "Копия", duplicatePicked],
+    [
+      "⧉",
+      "Ещё",
+      () => {
+        dr.multi = !dr.multi;
+        toast(dr.multi ? "Касайтесь других фигур, чтобы добавить их" : "Касание выбирает одну фигуру");
+        drawDraft();
+      },
+      dr.multi,
+    ],
+    ["✕", "Удалить", deletePicked],
+  ];
+  const s = d.sel;
+  if (s && isCorner(d.profiles[s.i], s.h))
+    items.unshift([
+      "◜",
+      "Скруглить",
+      async () => {
+        const v = evalExpr((await uiPrompt("Радиус скругления угла, мм", "", "Скруглить", true)) ?? "");
+        if (v === null || v < 0 || draft !== d || !d.profiles[s.i]) return;
+        keepStep(d);
+        d.profiles[s.i] = setCornerRadius(d.profiles[s.i], s.h, v);
+        renderProps();
+        drawDraft();
+      },
+    ]);
+  return items;
+}
+
+function drawingAnchor(d: Draft, dr: DrawingDraft): Vec3 | null {
+  const im = activeImage(dr);
+  const b = im ? bounds([], [{ ...im, hidden: false }]) : bounds(dr.picked.map((i) => d.profiles[i]));
+  if (!b) return null;
+  ctxBelow = [(b[0] + b[2]) / 2, b[1], 0];
+  return [(b[0] + b[2]) / 2, b[3], 0];
+}
+
+type Hint = { text: string; actions?: [string, () => void][]; warn?: boolean };
+/** Что сделать прямо сейчас — одной фразой над листом */
+function drawingHint(d: Draft, dr: DrawingDraft): Hint {
+  if (sketchConflict) return { text: "Размеры противоречат друг другу", actions: [["Отменить последний", stepBack]], warn: true };
+  if (d.tool !== "pick" && ghostShape(d) >= 0) return { text: "Коснитесь голубого числа, чтобы задать размер, — или рисуйте дальше" };
+  switch (d.tool) {
+    case "calib":
+      return {
+        text: dr.calib.length ? "Теперь коснитесь второго конца" : "Коснитесь двух концов отрезка, длину которого знаете",
+        actions: [["Пропустить", () => setTool("line")]],
+      };
+    case "line":
+      if (!d.poly.length) return { text: "Касайтесь углов по очереди" };
+      if (d.poly.length === 1) return { text: "Коснитесь следующей точки" };
+      return { text: "Дальше — или закончите", actions: [["✓ Закончить", endLine], ...(d.poly.length >= 3 ? [["⬠ Замкнуть", closePoly] as [string, () => void]] : [])] };
+    case "free":
+      return { text: "Нарисуйте фигуру одним движением — она выровняется" };
+    case "rect":
+    case "crect":
+      return { text: d.start ? "Коснитесь противоположного угла" : d.tool === "rect" ? "Проведите от угла до угла" : "Проведите от центра до угла" };
+    case "circle":
+      return { text: d.start ? "Коснитесь края окружности" : "Проведите от центра до края" };
+    case "ellipse":
+      return { text: "Проведите от центра наружу" };
+    case "axis":
+      return { text: "Проведите ось от начала до конца" };
+    case "arc":
+      return { text: d.slotLine ? "Отведите перо, задавая изгиб, и коснитесь" : "Проведите от начала дуги до её конца" };
+    case "slot":
+      return { text: d.slotLine ? "Отведите перо, задавая ширину, и коснитесь" : "Проведите вдоль паза" };
+    case "trim":
+      return { text: "Коснитесь лишнего куска линии" };
+    case "dim":
+      if (d.dimFirst) return { text: "Теперь вторая точка — или зелёная ось" };
+      return { text: d.dimLine ? "Число можно изменить касанием. Вторая линия — угол или расстояние" : "Коснитесь линии, окружности или двух точек" };
+    case "constraint": {
+      const def = CONSTRAINTS.find((c) => c.kind === d.conKind)!;
+      return { text: d.conFirst ? "Теперь коснитесь второго элемента" : `${def.glyph} ${def.hint}` };
+    }
+    default:
+      if (activeImage(dr)) return { text: "Тяните фото, чтобы сдвинуть, за угол — изменить размер" };
+      if (d.sel) return { text: "Тяните точку, чтобы изменить форму" };
+      if (dr.picked.length) return { text: dr.picked.length === 1 ? "Коснитесь голубого числа, чтобы задать размер" : "Тяните, чтобы передвинуть всё вместе" };
+      return { text: "Коснитесь линии или фото. По пустому месту — рамка" };
+  }
+}
+
+let drawUiKey = "";
+/** Подсказка, стартовый экран, отметка инструмента и панель у выделения — после каждой перерисовки */
+function updateDrawingUi(d: Draft) {
+  const dr = d.drawing;
+  if (!dr) return;
+  const empty = !dr.started && !d.profiles.length && !dr.images.length;
+  $("#draw-start").style.display = empty ? "" : "none";
+  const hint = drawingHint(d, dr);
+  const box = $("#draw-hint");
+  box.style.display = empty ? "none" : "";
+  // Перестраиваем только при смене: иначе кнопка исчезала бы под пером
+  const key = JSON.stringify([d.tool, hint.text, hint.actions?.map(([t]) => t)]);
+  if (box.dataset.key !== key) {
+    box.dataset.key = key;
+    box.classList.toggle("warn", !!hint.warn);
+    box.replaceChildren(el("span", { textContent: hint.text }));
+    for (const [text, fn] of hint.actions ?? []) {
+      const b = el("button", { textContent: text });
+      b.addEventListener("click", fn);
+      box.append(b);
+    }
+  }
+  document.querySelectorAll<HTMLElement>("#drawbar [data-tool]").forEach((b) => b.classList.toggle("on", b.dataset.tool === d.tool));
+  const more = RAIL_MORE.find(([t]) => t === d.tool);
+  const mb = $("#rail-more");
+  mb.classList.toggle("on", !!more);
+  mb.querySelector(".ico")!.textContent = more?.[1] ?? "⋯";
+  mb.querySelector(".lbl")!.textContent = more?.[2] ?? "Ещё";
+  const ctxKey = JSON.stringify([d.tool, dr.picked, dr.image, dr.multi, d.sel, drawingCtxItems(d, dr).length]);
+  if (ctxKey !== drawUiKey) {
+    drawUiKey = ctxKey;
+    closePopover();
+    renderCtxBar();
+  } else if (ctxAnchor) ctxAnchor = drawingAnchor(d, dr);
+}
+
+/** Клавиши чертежа; true — клавиша обработана */
+function drawingKey(d: Draft, dr: DrawingDraft, k: string): boolean {
+  const tools: Record<string, Tool> = { v: "pick", l: "line", r: "rect", c: "circle", a: "arc", d: "dim", t: "trim" };
+  if (tools[k]) setTool(tools[k]);
+  else if (k === "enter") endLine();
+  else if (k === "delete" || k === "backspace") d.sel ? deleteSelectedPoint() : deletePicked();
+  else if (k === "escape") {
+    // Шаг за шагом: незаконченная фигура → инструмент → выделение. Чертёж клавишей не закрывается
+    if (d.poly.length) endLine();
+    else if (d.start || d.slotLine) stepBack();
+    else if (d.tool !== "pick") setTool("pick");
+    else {
+      dr.picked = [];
+      dr.image = d.sel = null;
+      renderProps();
+      drawDraft();
+    }
+  } else return false;
+  return true;
 }
 
 // ---------- вытягивание ----------
@@ -2937,7 +3427,9 @@ const commands: Record<string, () => void> = {
   duplicate,
   delete: remove,
   undo: () => (mode === "sketch" ? stepBack() : doc.undo()),
-  redo: () => doc.redo(),
+  redo: () => (mode === "sketch" ? stepForward() : doc.redo()),
+  "draw-photo": () => addReferenceImage(),
+  "draw-blank": () => setTool("line"),
   fit: () => (draft?.drawing ? fitDrawing() : view.fit()),
   stl: () => exportFile("stl"),
   step: () => exportFile("step"),
@@ -2979,7 +3471,10 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (mode === "sketch") {
-    if (mod && k === "z") stepBack();
+    if (mod && k === "z") e.shiftKey ? stepForward() : stepBack();
+    else if (mod && k === "y") stepForward();
+    else if (mod) return;
+    else if (draft?.drawing && drawingKey(draft, draft.drawing, k)) return;
     else if (k === "o") toggleOrtho();
     else if ((k === "delete" || k === "backspace") && draft?.sel) deleteSelectedPoint();
     else if ((k === "delete" || k === "backspace") && draft?.drawing) deletePicked();
@@ -3272,25 +3767,17 @@ function renderSketchPanel(root: HTMLElement) {
   // Два режима: рисование фигур или связи и размеры (у каждого свои инструменты)
   root.append(
     segmented(
-      d.drawing
-        ? [
-            ["draw", "✎ Линии"],
-            ["rel", "↔ Размеры"],
-            ["sheet", "🖼 Лист"],
-          ]
-        : [
-            ["draw", "✎ Рисование"],
-            ["rel", "∥ Связи и размеры"],
-          ],
+      [
+        ["draw", "✎ Рисование"],
+        ["rel", "∥ Связи и размеры"],
+      ],
       d.panel,
       (v) => setSketchPanel(d, v as Draft["panel"]),
     ),
   );
   if (d.panel === "rel") return renderRelPanel(root, d);
-  if (d.drawing && d.panel === "sheet") return renderSheetPanel(root, d, d.drawing);
-  if (d.drawing) root.append(section("dr-style", "Цвет и толщина", true, renderStyleBox(d, d.drawing)));
   const tools = el("div", { className: "tools" });
-  for (const t of TOOLS.filter((x) => x.id !== "constraint" && x.id !== "dim" && (x.id !== "pick" || d.drawing))) {
+  for (const t of TOOLS.filter((x) => x.id !== "constraint" && x.id !== "dim" && x.id !== "pick")) {
     const b = el("button", { className: d.tool === t.id ? "on" : "", title: t.label }, el("span", { className: "ico", textContent: t.ico }), t.label);
     b.addEventListener("click", () => setTool(t.id));
     tools.append(b);
@@ -3343,8 +3830,7 @@ function renderSketchPanel(root: HTMLElement) {
 function setSketchPanel(d: Draft, v: Draft["panel"]) {
   if (d.panel === v) return;
   d.panel = v;
-  // На чертеже главное на этой вкладке — размеры, в эскизе — связи
-  setTool(v === "rel" ? (d.drawing ? "dim" : "constraint") : v === "sheet" ? "image" : d.lastDraw);
+  setTool(v === "rel" ? "constraint" : d.lastDraw);
 }
 
 /** Режим «Связи и размеры»: типы связей, размеры, их списки */
@@ -3550,6 +4036,7 @@ function renderProps() {
   distInput = opBox = null;
   if (mode !== "normal") renderOpPanel(null);
   if (mode === "pickPlane") return renderPickPlane(root);
+  if (mode === "sketch" && draft?.drawing) return renderDrawingPanel(root, draft, draft.drawing);
   if (mode === "sketch") return renderSketchPanel(root);
   const ctx = extrudeCtx();
   renderOpPanel(ctx);
@@ -4074,9 +4561,12 @@ type CtxItem = [ico: string, label: string, fn: (btn: HTMLElement) => void, on?:
 const ctxBar = el("div", { className: "ctxbar" });
 $("#viewport").append(ctxBar);
 let ctxAnchor: Vec3 | null = null;
+/** Нижний край выделения на чертеже */
+let ctxBelow: Vec3 | null = null;
 
 /** Действия для текущего выделения — рядом с ним, чтобы не тянуться к правой панели */
 function ctxItems(): CtxItem[] {
+  if (draft?.drawing) return drawingCtxItems(draft, draft.drawing);
   if (mode !== "normal") return [];
   const sel = selectedBodies();
   if (sub) {
@@ -4158,6 +4648,7 @@ function ctxItems(): CtxItem[] {
 
 /** Точка в мире, у которой стоит панель: центр тела, грань, ребро, профиль или плоскость */
 function ctxAnchorPoint(): Vec3 | null {
+  if (draft?.drawing) return drawingAnchor(draft, draft.drawing);
   if (mode !== "normal") return null;
   if (sub) return edgeCtx()?.frame.mid ?? faceCtx()?.frame.center ?? view.centerOf(sub.bodyId) ?? null;
   const ctx = extrudeCtx();
@@ -4190,8 +4681,9 @@ function positionCtxBar() {
   const h = ctxBar.offsetHeight;
   const x = Math.max(8, Math.min(sp.x - w / 2, host.clientWidth - w - 8));
   // Над объектом; если сверху места нет — под ним
-  let y = sp.y - h - 90;
-  if (y < 8) y = Math.min(sp.y + 90, host.clientHeight - h - 8);
+  let y = sp.y - h - (ctxBelow ? 46 : 90);
+  // На чертеже сверху — строка подсказки, а «под объектом» — под его нижним краем
+  if (ctxBelow ? y < 64 : y < 8) y = Math.min((ctxBelow ? view.screenOf(ctxBelow).y + 46 : sp.y + 90), host.clientHeight - h - 8);
   ctxBar.style.transform = `translate(${x.toFixed(0)}px, ${y.toFixed(0)}px)`;
   ctxBar.style.visibility = sp.visible ? "" : "hidden";
 }

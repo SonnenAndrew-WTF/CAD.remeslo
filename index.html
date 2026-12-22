@@ -38,7 +38,18 @@
         <div id="tool-groups"></div>
       </nav>
 
+      <!-- Инструменты чертежа (строятся в main.ts), видны только в его режиме -->
+      <nav id="drawbar"></nav>
+
       <main id="viewport">
+        <div id="draw-hint" style="display: none"></div>
+        <div id="draw-start" style="display: none">
+          <h2>С чего начнём?</h2>
+          <div class="empty-actions">
+            <button data-cmd="draw-photo"><span class="ico">🖼</span>Обвести фото</button>
+            <button data-cmd="draw-blank"><span class="ico">✎</span>С чистого листа</button>
+          </div>
+        </div>
         <div id="empty-state" style="display: none">
           <h2>Начните модель</h2>
           <div class="empty-actions">
