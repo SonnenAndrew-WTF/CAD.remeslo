@@ -31,8 +31,22 @@ export interface LineStyle {
   dash: "solid" | "dash" | "dashdot";
 }
 
-/** Фигура эскиза или чертежа; style задаётся только на чертежах */
-export type Profile = ProfileShape & { style?: LineStyle };
+/** Сведения о фигуре, не зависящие от её формы */
+export interface ProfileMeta {
+  /** Стиль линии — только на чертежах */
+  style?: LineStyle;
+  /** Макроэлементы, в которые входит фигура, начиная с внешнего */
+  group?: number[];
+  /** Постоянный номер: на него ссылаются массивы (номера в списке сдвигаются при удалении) */
+  uid?: number;
+  /** Копия, созданная массивом id; k — порядковый номер. Строится из образца заново */
+  arr?: { id: number; k: number };
+}
+
+/** Фигура эскиза или чертежа */
+export type Profile = ProfileShape & ProfileMeta;
+
+export const metaOf = ({ style, group, uid, arr }: Profile): ProfileMeta => ({ style, group, uid, arr });
 
 /** radii — радиусы скругления углов в порядке вершин контура (0 — острый угол) */
 export type ProfileShape =
@@ -337,6 +351,42 @@ export function translateProfile(p: Profile, dx: number, dy: number): Profile {
   }
 }
 
+/** Повернуть вокруг точки c на угол a (радианы), затем сдвинуть на d */
+export function transformProfile(p: Profile, a: number, c: V2, d: V2): Profile {
+  if (Math.abs(Math.sin(a / 2)) < 1e-12) return translateProfile(p, d[0], d[1]);
+  const [cos, sin] = [Math.cos(a), Math.sin(a)];
+  const t = (q: V2): V2 => [c[0] + (q[0] - c[0]) * cos - (q[1] - c[1]) * sin + d[0], c[1] + (q[0] - c[0]) * sin + (q[1] - c[1]) * cos + d[1]];
+  switch (p.kind) {
+    case "circle": {
+      const [cx, cy] = t([p.cx, p.cy]);
+      return { ...p, cx, cy };
+    }
+    case "slot":
+    case "axis":
+      return { ...p, a: t(p.a), b: t(p.b) };
+    case "arc":
+      return { ...p, a: t(p.a), b: t(p.b), m: t(p.m) };
+    case "poly":
+    case "path":
+      return { ...p, pts: p.pts.map(t) };
+    case "rect": {
+      const pts = rectCorners(p).map(t);
+      // Четверть оборота: стороны снова по осям — прямоугольник остаётся прямоугольником
+      if (Math.abs(sin * cos) < 1e-9 && !p.radii?.some((r) => r !== p.radii![0])) return { ...rectFrom(pts[0], pts[2]), radii: p.radii, ...metaOf(p) } as Profile;
+      return { kind: "poly", pts, radii: p.radii, ...metaOf(p) };
+    }
+    case "ellipse": {
+      const [cx, cy] = t([p.cx, p.cy]);
+      if (Math.abs(sin) < 1e-9) return { ...p, cx, cy };
+      if (Math.abs(cos) < 1e-9) return { ...p, cx, cy, rx: p.ry, ry: p.rx };
+      // Наклонного эллипса среди фигур нет — точный контур ломаной
+      return { kind: "poly", pts: outline(p).map(t), ...metaOf(p) };
+    }
+    case "region":
+      return p;
+  }
+}
+
 /** Перенести ручку h в точку q */
 export function moveHandle(p: Profile, h: number, q: V2): Profile {
   switch (p.kind) {
@@ -347,7 +397,7 @@ export function moveHandle(p: Profile, h: number, q: V2): Profile {
       }
       // Противоположный угол остаётся на месте
       const opp = rectCorners(p)[(h + 2) % 4];
-      return { ...rectFrom(opp, q), radii: p.radii, style: p.style } as Profile;
+      return { ...rectFrom(opp, q), radii: p.radii, ...metaOf(p) } as Profile;
     }
     case "circle":
     case "ellipse":
@@ -369,7 +419,7 @@ export function moveHandle(p: Profile, h: number, q: V2): Profile {
 export function deleteHandle(p: Profile, h: number): Profile | null {
   if (p.kind === "rect" && h < 4) {
     const keep = [0, 1, 2, 3].filter((i) => i !== h);
-    return { kind: "poly", pts: keep.map((i) => rectCorners(p)[i]), radii: p.radii && keep.map((i) => p.radii![i]), style: p.style };
+    return { kind: "poly", pts: keep.map((i) => rectCorners(p)[i]), radii: p.radii && keep.map((i) => p.radii![i]), ...metaOf(p) };
   }
   if (p.kind === "poly" && p.pts.length > 3) {
     return { ...p, pts: p.pts.filter((_, i) => i !== h), radii: p.radii?.filter((_, i) => i !== h) };

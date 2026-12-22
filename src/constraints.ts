@@ -1,6 +1,6 @@
 // Геометрические связи эскиза и численный решатель (все связи одновременно).
 // Размеры (длина, диаметр) — тоже связи: перетаскивание точек их не меняет.
-import { arcGeom, closestOnSegment, dist2, handles, segments, type Profile, type V2 } from "./sketch";
+import { metaOf, transformProfile, arcGeom, closestOnSegment, dist2, handles, outline, segments, type Profile, type V2 } from "./sketch";
 
 export type EntKind = "pt" | "line" | "circle";
 /** Элемент эскиза: профиль i, номер элемента e (точка-ручка, сторона или окружность) */
@@ -153,7 +153,7 @@ export function angleGeom(l1: [V2, V2], l2: [V2, V2]): { X: V2; a1: number; a2: 
 
 /** Прямоугольник с наклонной стороной уже не прямоугольник — переводим в многоугольник */
 export function toPoly(p: Profile): Profile {
-  return p.kind === "rect" ? { kind: "poly", pts: handles(p).slice(0, 4), radii: p.radii, style: p.style } : p;
+  return p.kind === "rect" ? { kind: "poly", pts: handles(p).slice(0, 4), radii: p.radii, ...metaOf(p) } : p;
 }
 
 /** Ближайший к точке элемент нужного типа в пределах tol; withOrigin — и начало координат/оси */
@@ -274,6 +274,74 @@ function withParams(p: Profile, v: number[], o: number): Profile {
     default:
       return p;
   }
+}
+
+/**
+ * Переменные решателя. Обычная фигура даёт все свои параметры, макроэлемент — только сдвиг
+ * и поворот целиком (без поворота, если в нём есть прямоугольник или эллипс: они бывают лишь
+ * по осям). Если изменён размер внутри макроэлемента, его фигуры решаются как обычные
+ */
+interface Unit {
+  members: number[];
+  /** Номер первой переменной и их количество */
+  o: number;
+  n: number;
+  /** Жёсткий макроэлемент: центр поворота и радиус (угол измеряется длиной дуги, мм) */
+  rigid?: { c: V2; r: number; rot: boolean };
+}
+
+function makeUnits(profiles: Profile[], used: Set<number>, cons: Constraint[]) {
+  const units: Unit[] = [];
+  const x0: number[] = [];
+  const done = new Set<number>();
+  /** Связи внутри жёстких макроэлементов — выполнены и нарушиться не могут */
+  const inner = new Set<Constraint>();
+  const add = (u: Omit<Unit, "o" | "n">, v: number[]) => {
+    units.push({ ...u, o: x0.length, n: v.length });
+    x0.push(...v);
+    u.members.forEach((i) => done.add(i));
+  };
+  for (const i of [...used].sort((a, b) => a - b)) {
+    if (done.has(i)) continue;
+    const g = profiles[i].group?.[0];
+    const members = g === undefined ? [i] : profiles.flatMap((p, j) => (p.group?.[0] === g && !p.arr ? [j] : []));
+    if (members.length > 1) {
+      const has = (r: EntRef) => members.includes(r.i);
+      const own = cons.filter((c) => has(c.a) && has(c.b) && c.kind !== "fix" && c.kind !== "horizontal" && c.kind !== "vertical");
+      const r: number[] = [];
+      for (const c of own) residuals(profiles, c, r);
+      if (r.every((v) => Math.abs(v) < 1e-3)) {
+        own.forEach((c) => inner.add(c));
+        const pts = members.flatMap((j) => outline(profiles[j]));
+        const [xs, ys] = [pts.map((q) => q[0]), pts.map((q) => q[1])];
+        const [ax, bx, ay, by] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+        const rot = !members.some((j) => profiles[j].kind === "rect" || profiles[j].kind === "ellipse");
+        add({ members, rigid: { c: [(ax + bx) / 2, (ay + by) / 2], r: Math.max(1, Math.hypot(bx - ax, by - ay) / 2), rot } }, rot ? [0, 0, 0] : [0, 0]);
+        continue;
+      }
+    }
+    for (const j of members) add({ members: [j] }, params(profiles[j]));
+  }
+  const build = (x: number[]) => {
+    const ps = profiles.slice();
+    for (const u of units) {
+      if (!u.rigid) ps[u.members[0]] = withParams(profiles[u.members[0]], x, u.o);
+      else for (const j of u.members) ps[j] = transformProfile(profiles[j], u.rigid.rot ? x[u.o + 2] / u.rigid.r : 0, u.rigid.c, [x[u.o], x[u.o + 1]]);
+    }
+    return ps;
+  };
+  return { units, x0, build, cons: cons.filter((c) => !inner.has(c)) };
+}
+
+/** Переменные, от которых зависит элемент: их «замораживают», чтобы он остался на месте */
+function varsOf(profiles: Profile[], units: Unit[], r: EntRef): number[] {
+  const u = units.find((x) => x.members.includes(r.i));
+  if (!u) return [];
+  const p = profiles[r.i];
+  const all = Array.from({ length: u.n }, (_, k) => u.o + k);
+  if (u.rigid || (p.kind !== "poly" && p.kind !== "path")) return all;
+  const pts = r.t === "line" ? [r.e, (r.e + 1) % p.pts.length] : [r.e];
+  return pts.flatMap((k) => [u.o + 2 * k, u.o + 2 * k + 1]);
 }
 
 const cross2 = (a: V2, b: V2) => a[0] * b[1] - a[1] * b[0];
@@ -412,34 +480,43 @@ function linsolve(A: number[][], b: number[]): number[] | null {
 
 const W_CON = 30; // вес связей
 const W_DRAG = 1; // палец тянет точку слабее, чем держат связи
+const W_TURN = 50; // макроэлемент скорее переедет, чем повернётся
 const W_REG = 0.02; // остальное по возможности остаётся на месте
 
 /**
  * Решить связи на месте. fixed — точка под пальцем (её положение — желаемое, не обязательное).
+ * hold — элементы, которые должны остаться на месте, подстраиваются остальные; если так
+ * связи не выполнить (второй элемент закреплён), двигается и опорный.
  * Возвращает false, если связи противоречат друг другу и выполнить все нельзя.
  */
-export function solve(profiles: Profile[], constraints: Constraint[], fixed: Fixed = null, refDims: RefDimEq[] = []): boolean {
-  const cons = constraints.filter((c) => isValidRef(profiles, c.a) && isValidRef(profiles, c.b));
+export function solve(profiles: Profile[], constraints: Constraint[], fixed: Fixed = null, refDims: RefDimEq[] = [], hold: EntRef[] = []): boolean {
+  const before = profiles.slice();
+  const attempt = (h: EntRef[], turn: boolean) => {
+    if (solveOnce(profiles, constraints, fixed, refDims, h, turn)) return true;
+    before.forEach((p, i) => (profiles[i] = p));
+    return false;
+  };
+  // Макроэлемент поворачиваем, только если сдвигом связи не выполнить
+  const macro = profiles.some((p) => p.group);
+  if (hold.length && ((macro && attempt(hold, false)) || attempt(hold, true))) return true;
+  if (macro && attempt([], false)) return true;
+  return solveOnce(profiles, constraints, fixed, refDims, [], true);
+}
+
+function solveOnce(profiles: Profile[], constraints: Constraint[], fixed: Fixed, refDims: RefDimEq[], hold: EntRef[], turn: boolean): boolean {
+  const all = constraints.filter((c) => isValidRef(profiles, c.a) && isValidRef(profiles, c.b));
   const rds = refDims.filter((r) => r.v !== undefined && profiles[r.i] && handles(profiles[r.i])[r.h]);
-  if (!cons.length && !rds.length) return true;
+  if (!all.length && !rds.length) return true;
   // Переменные — только фигуры, участвующие в связях
   const used = new Set<number>();
-  for (const c of cons) for (const r of [c.a, c.b]) if (r.i !== ORIGIN) used.add(r.i);
+  for (const c of all) for (const r of [c.a, c.b]) if (r.i !== ORIGIN) used.add(r.i);
   for (const r of rds) used.add(r.i);
-  const idx = [...used].sort((a, b) => a - b);
-  const offs = new Map<number, number>();
-  const x0: number[] = [];
-  for (const i of idx) {
-    offs.set(i, x0.length);
-    x0.push(...params(profiles[i]));
-  }
+  const { units, x0, build, cons } = makeUnits(profiles, used, all);
   const n = x0.length;
   if (!n) return true;
-  const build = (x: number[]) => {
-    const ps = profiles.slice();
-    for (const i of idx) ps[i] = withParams(profiles[i], x, offs.get(i)!);
-    return ps;
-  };
+  const turns = new Set(units.flatMap((u) => (u.rigid?.rot ? [u.o + 2] : [])));
+  const frozen = new Set(hold.filter((r) => r.i !== ORIGIN && isValidRef(profiles, r)).flatMap((r) => varsOf(profiles, units, r)));
+  if (!turn) turns.forEach((j) => frozen.add(j));
   const dragTarget = fixed && used.has(fixed.i) ? handles(profiles[fixed.i])[fixed.h] : null;
 
   /** Все невязки: связи, размеры до граней, палец, «остаться на месте» */
@@ -455,7 +532,7 @@ export function solve(profiles: Profile[], constraints: Constraint[], fixed: Fix
       const q = handles(ps[fixed!.i])[fixed!.h];
       r.push(W_DRAG * (q[0] - dragTarget[0]), W_DRAG * (q[1] - dragTarget[1]));
     }
-    for (let j = 0; j < n; j++) r.push(wReg * (x[j] - anchor[j]));
+    for (let j = 0; j < n; j++) r.push(wReg * (turns.has(j) ? W_TURN : 1) * (x[j] - anchor[j]));
     return { r, m };
   };
 
@@ -480,6 +557,8 @@ export function solve(profiles: Profile[], constraints: Constraint[], fixed: Fix
       // Якобиан численно
       const J: number[][] = cur.r.map(() => new Array(n).fill(0));
       for (let j = 0; j < n; j++) {
+        // Нулевой столбец: шаг по этой переменной всегда ноль
+        if (frozen.has(j)) continue;
         const h = 1e-6 * Math.max(1, Math.abs(x[j]));
         const xj = x[j];
         x[j] = xj + h;
@@ -522,10 +601,10 @@ export function solve(profiles: Profile[], constraints: Constraint[], fixed: Fix
     }
   }
   const ps = build(x);
-  for (const i of idx) profiles[i] = ps[i];
+  for (const u of units) for (const i of u.members) profiles[i] = ps[i];
   // Проверка: всё ли выполнено
   const r: number[] = [];
-  for (const c of cons) residuals(ps, c, r);
+  for (const c of all) residuals(ps, c, r);
   for (const d of rds) r.push(Math.abs(sdist(handles(ps[d.i])[d.h], d.ref[0], d.ref[1])) - d.v!);
   return r.every((v) => Math.abs(v) < 1e-3);
 }
@@ -541,10 +620,14 @@ export function prepareProfiles(profiles: Profile[], c: Constraint): Constraint[
   const extra: Constraint[] = [];
   if (!NEEDS_POLY.includes(c.kind)) return extra;
   for (const r of [c.a, c.b]) {
-    if (r.t !== "line" || r.i === ORIGIN || profiles[r.i]?.kind !== "rect") continue;
-    profiles[r.i] = toPoly(profiles[r.i]);
-    for (let e = 0; e < 3; e++)
-      extra.push({ kind: "perpendicular", a: { i: r.i, e, t: "line" }, b: { i: r.i, e: e + 1, t: "line" }, auto: true });
+    if (r.t !== "line" || r.i === ORIGIN || !profiles[r.i]) continue;
+    // Макроэлемент повернётся целиком — многоугольниками становятся все его прямоугольники
+    const g = profiles[r.i].group?.[0];
+    profiles.forEach((p, i) => {
+      if (p.kind !== "rect" || p.arr || !(i === r.i || (g !== undefined && p.group?.[0] === g))) return;
+      profiles[i] = toPoly(p);
+      for (let e = 0; e < 3; e++) extra.push({ kind: "perpendicular", a: { i, e, t: "line" }, b: { i, e: e + 1, t: "line" }, auto: true });
+    });
   }
   return extra;
 }
@@ -559,24 +642,18 @@ export function prepareProfiles(profiles: Profile[], c: Constraint): Constraint[
  * снимаем отдельным уравнением (m — посередине дуги).
  */
 export function definedProfiles(profiles: Profile[], constraints: Constraint[], refDims: RefDimEq[] = []): boolean[] {
-  const cons = constraints.filter((c) => isValidRef(profiles, c.a) && isValidRef(profiles, c.b));
+  const all = constraints.filter((c) => isValidRef(profiles, c.a) && isValidRef(profiles, c.b));
   const rds = refDims.filter((r) => r.v !== undefined && profiles[r.i] && handles(profiles[r.i])[r.h]);
-  const offs: number[] = [];
-  const x0: number[] = [];
-  profiles.forEach((p) => {
-    offs.push(x0.length);
-    x0.push(...params(p));
-  });
+  const { units, x0, build, cons } = makeUnits(profiles, new Set(profiles.keys()), all);
   const n = x0.length;
   if (!n) return profiles.map(() => false);
-  const build = (x: number[]) => profiles.map((p, i) => withParams(p, x, offs[i]));
   const resid = (x: number[]) => {
     const ps = build(x);
     const r: number[] = [];
     for (const c of cons) residuals(ps, c, r);
     for (const d of rds) r.push(Math.abs(sdist(handles(ps[d.i])[d.h], d.ref[0], d.ref[1])) - d.v!);
-    ps.forEach((p) => {
-      if (p.kind !== "arc") return;
+    ps.forEach((p, i) => {
+      if (p.kind !== "arc" || units.some((u) => u.rigid && u.members.includes(i))) return;
       const g = arcGeom(p);
       if (!g) return;
       const t = g.a0 + g.sw / 2;
@@ -629,10 +706,8 @@ export function definedProfiles(profiles: Profile[], constraints: Constraint[], 
   pivots.forEach((c, rIdx) => {
     determined[c] = free.every((f) => Math.abs(J[rIdx][f]) < 1e-6);
   });
-  return profiles.map((p, i) => {
-    const k = params(p).length;
-    if (!k) return false;
-    for (let j = offs[i]; j < offs[i] + k; j++) if (!determined[j]) return false;
-    return true;
+  return profiles.map((_, i) => {
+    const u = units.find((x) => x.members.includes(i));
+    return !!u?.n && determined.slice(u.o, u.o + u.n).every(Boolean);
   });
 }

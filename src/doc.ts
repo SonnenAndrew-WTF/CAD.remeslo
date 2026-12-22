@@ -4,6 +4,7 @@
 import type { Primitive, Shape, Vec3, SketchPlane, Profile } from "./kernel";
 import type { RefDim } from "./sketch";
 import type { Drawing } from "./drawing";
+import type { ArrayDef } from "./arrays";
 import type { Constraint } from "./constraints";
 
 export interface Body {
@@ -31,6 +32,7 @@ export interface Sketch {
   refDims?: RefDim[];
   /** Геометрические связи между элементами эскиза */
   constraints?: Constraint[];
+  arrays?: ArrayDef[];
 }
 
 /** Дополнительная (вспомогательная) плоскость для эскизов */

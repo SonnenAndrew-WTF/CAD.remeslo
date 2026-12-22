@@ -19,7 +19,7 @@ const PALM_MS = 500; // ms — сколько после пера касания
 const GESTURE_MS = 350; // ms — касание несколькими пальцами для отмены/повтора
 const GESTURE_MOVE = 14; // px — допустимое смещение пальцев в таком касании
 const SNAP_RADIUS = 16; // px — радиус прилипания к точкам эскиза
-const SNAP_STEPS = [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
+const SNAP_STEPS = [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 1e4, 1e5];
 const EDGE_PICK_PX = 16; // px — насколько близко к ребру нужно коснуться
 const AUTO_EDGE_PX = 11; // px — в режиме «Авто» ребро выбирается, только если касание совсем рядом
 const LONG_PRESS_MS = 550; // ms — удержание пера/пальца на месте
@@ -84,8 +84,10 @@ export interface DraftView {
   hover?: { pts: V2[]; lines: V2[][] };
   /** Фигуры, полностью определённые связями и размерами, — рисуются бордовым */
   defined?: boolean[];
-  /** Чертёж: линии своим цветом, толщиной и штрихом, без заливок; picked — выбранные фигуры */
-  styled?: { picked: number[] };
+  /** Чертёж: линии своим цветом, толщиной и штрихом, без заливок */
+  styled?: boolean;
+  /** Выбранные фигуры — с широкой голубой подсветкой */
+  picked?: number[];
 }
 
 export type SketchEvent = "down" | "move" | "up" | "hover" | "cancel";
@@ -1377,6 +1379,8 @@ export class Viewport {
     const ppu = this.pxPerUnit();
     const el = this.renderer.domElement;
     const t = this.orbit.target;
+    // Отдалили за разумные пределы — сетка слилась бы в пятно, оставляем прежнюю
+    if (!(step * ppu >= 4)) return;
     // Запас в полэкрана: при сдвиге вида сетку не нужно строить каждый кадр
     const block = Math.max(10, Math.ceil(Math.max(el.clientWidth, el.clientHeight) / ppu / step / 20) * 10);
     const [ix, iy] = [Math.round(t.x / step / block), Math.round(t.y / step / block)];
@@ -1554,7 +1558,7 @@ export class Viewport {
   /** Шаг сетки привязки: наименьший «круглый» шаг не мельче ~12 px */
   snapStep() {
     const ppu = this.pxPerUnit();
-    return SNAP_STEPS.find((s) => s * ppu >= 12) ?? 1000;
+    return SNAP_STEPS.find((s) => s * ppu >= 12) ?? 1e5;
   }
 
   private emitSketch(type: SketchEvent, e: PointerEvent) {
@@ -1605,22 +1609,28 @@ export class Viewport {
     const toV = (pts: V2[]) => pts.map(([x, y]) => new THREE.Vector3(x, y, 0));
     // Всё в черновике рисуется без проверки глубины — эскиз виден и внутри тела
     const upp = 1 / this.pxPerUnit();
+    const fat = (pos: number[], color: THREE.ColorRepresentation, linewidth: number, order: number) => {
+      if (!pos.length) return;
+      const ln = new LineSegments2(new LineSegmentsGeometry().setPositions(pos), new LineMaterial({ color, linewidth, depthTest: false }));
+      ln.renderOrder = order;
+      ln.frustumCulled = false;
+      add(ln);
+    };
+    for (const i of v.picked ?? []) {
+      const p = v.closed[i];
+      const o = p ? outline(p) : [];
+      const pts = p && isClosed(p) ? [...o, o[0]] : o;
+      const w = v.styled ? (p?.style?.width ?? 0.7) * PX_PER_MM : 1;
+      fat(pts.slice(1).flatMap((b, k) => [pts[k][0], pts[k][1], 0, b[0], b[1], 0]), v.styled ? 0x9cc7ff : 0x3b7ddd, w + 8, 1);
+    }
     if (v.styled)
-      v.closed.forEach((p, i) => {
+      v.closed.forEach((p) => {
         const st = p.style ?? { color: "#111827", width: 0.7, dash: "solid" as const };
         const pts = outline(p);
         const loop = isClosed(p) ? [...pts, pts[0]] : pts;
         const segs = dashSegments(loop, DASHES[st.dash].map((x) => x * PX_PER_MM * upp));
         const pos = segs.flatMap(([a, b]) => [a[0], a[1], 0, b[0], b[1], 0]);
-        const fat = (color: THREE.ColorRepresentation, linewidth: number, order: number) => {
-          const ln = new LineSegments2(new LineSegmentsGeometry().setPositions(pos), new LineMaterial({ color, linewidth, depthTest: false }));
-          ln.renderOrder = order;
-          ln.frustumCulled = false;
-          add(ln);
-        };
-        if (!pos.length) return;
-        if (v.styled!.picked.includes(i)) fat(0x9cc7ff, st.width * PX_PER_MM + 8, 1);
-        fat(st.color, Math.max(1, st.width * PX_PER_MM), 2);
+        fat(pos, st.color, Math.max(1, st.width * PX_PER_MM), 2);
       });
     else v.closed.forEach((p, i) => {
       const pts = outline(p);

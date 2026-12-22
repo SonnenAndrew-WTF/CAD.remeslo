@@ -4,6 +4,7 @@
 import { angleGeom, isDim, isValidRef, lineOf, type Constraint } from "./constraints";
 import { profileCurves } from "./regions";
 import { arcGeom, dist2, fmt, footOnLine, handles, outline, type LineStyle, type Profile, type RefDim, type V2 } from "./sketch";
+import type { ArrayDef } from "./arrays";
 import type { Dim } from "./viewport";
 
 /** Изображение-подложка: центр, размеры и поворот — в мм чертежа */
@@ -29,6 +30,7 @@ export interface Drawing {
   constraints: Constraint[];
   refDims: RefDim[];
   images: RefImage[];
+  arrays?: ArrayDef[];
   /** Масштаб листа: сколько мм натуры в 1 мм бумаги; 0 — подобрать под A4 */
   scale: number;
 }
