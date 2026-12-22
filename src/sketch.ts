@@ -24,8 +24,18 @@ export interface RegionPart {
   holes: RSeg[][];
 }
 
+/** Стиль линии на чертеже: толщина — в мм на листе, на экране и в файле не зависит от масштаба вида */
+export interface LineStyle {
+  color: string;
+  width: number;
+  dash: "solid" | "dash" | "dashdot";
+}
+
+/** Фигура эскиза или чертежа; style задаётся только на чертежах */
+export type Profile = ProfileShape & { style?: LineStyle };
+
 /** radii — радиусы скругления углов в порядке вершин контура (0 — острый угол) */
-export type Profile =
+export type ProfileShape =
   | { kind: "rect"; x: number; y: number; w: number; h: number; radii?: number[] }
   | { kind: "circle"; cx: number; cy: number; r: number }
   | { kind: "ellipse"; cx: number; cy: number; rx: number; ry: number }
@@ -337,7 +347,7 @@ export function moveHandle(p: Profile, h: number, q: V2): Profile {
       }
       // Противоположный угол остаётся на месте
       const opp = rectCorners(p)[(h + 2) % 4];
-      return { ...rectFrom(opp, q), radii: p.radii } as Profile;
+      return { ...rectFrom(opp, q), radii: p.radii, style: p.style } as Profile;
     }
     case "circle":
     case "ellipse":
@@ -359,7 +369,7 @@ export function moveHandle(p: Profile, h: number, q: V2): Profile {
 export function deleteHandle(p: Profile, h: number): Profile | null {
   if (p.kind === "rect" && h < 4) {
     const keep = [0, 1, 2, 3].filter((i) => i !== h);
-    return { kind: "poly", pts: keep.map((i) => rectCorners(p)[i]), radii: p.radii && keep.map((i) => p.radii![i]) };
+    return { kind: "poly", pts: keep.map((i) => rectCorners(p)[i]), radii: p.radii && keep.map((i) => p.radii![i]), style: p.style };
   }
   if (p.kind === "poly" && p.pts.length > 3) {
     return { ...p, pts: p.pts.filter((_, i) => i !== h), radii: p.radii?.filter((_, i) => i !== h) };

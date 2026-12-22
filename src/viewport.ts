@@ -10,6 +10,7 @@ import type { Body, RefPlane, Sketch } from "./doc";
 import { mesh, type Shape } from "./kernel";
 import { sketchRegions } from "./regions";
 import { definedProfiles } from "./constraints";
+import { DASHES, PX_PER_MM, dashSegments, type RefImage } from "./drawing";
 import { arcGeom, closestOnSegment, dot, handles, isClosed, outline, sub, toLocal, toWorld, type Profile, type SketchPlane, type V2, type Vec3 } from "./sketch";
 
 const TAP_MAX_MOVE = 10; // px
@@ -18,7 +19,7 @@ const PALM_MS = 500; // ms — сколько после пера касания
 const GESTURE_MS = 350; // ms — касание несколькими пальцами для отмены/повтора
 const GESTURE_MOVE = 14; // px — допустимое смещение пальцев в таком касании
 const SNAP_RADIUS = 16; // px — радиус прилипания к точкам эскиза
-const SNAP_STEPS = [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100];
+const SNAP_STEPS = [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
 const EDGE_PICK_PX = 16; // px — насколько близко к ребру нужно коснуться
 const AUTO_EDGE_PX = 11; // px — в режиме «Авто» ребро выбирается, только если касание совсем рядом
 const LONG_PRESS_MS = 550; // ms — удержание пера/пальца на месте
@@ -79,6 +80,8 @@ export interface DraftView {
   hover?: { pts: V2[]; lines: V2[][] };
   /** Фигуры, полностью определённые связями и размерами, — рисуются бордовым */
   defined?: boolean[];
+  /** Чертёж: линии своим цветом, толщиной и штрихом, без заливок; picked — выбранные фигуры */
+  styled?: { picked: number[] };
 }
 
 export type SketchEvent = "down" | "move" | "up" | "hover" | "cancel";
@@ -106,6 +109,9 @@ const PALETTES: Record<"dark" | "light", Palette> = {
   dark: { bg: 0x1a1d23, grid: [0x4a505c, 0x2c3038], sketchGrid: [0x5a6170, 0x343943], draft: 0xffffff, sketchLine: 0x9fc0ff, dim: 0xc9d4e8, edges: 0x15171c, defined: 0xc8415f },
   light: { bg: 0xdde3ea, grid: [0x9aa4b2, 0xc4cbd5], sketchGrid: [0x8a94a3, 0xbac2cd], draft: 0x1d2330, sketchLine: 0x2f5fc0, dim: 0x3a4456, edges: 0x2a2f38, defined: 0x8e1b36 },
 };
+
+/** Чертёж — всегда белый лист, независимо от темы: цвета линий видны такими, какими уйдут в файл */
+const PAPER: Palette = { bg: 0xffffff, grid: [0xb8c0cc, 0xe3e7ed], sketchGrid: [0xc3cad5, 0xe6eaf0], draft: 0x1d2330, sketchLine: 0x2f5fc0, dim: 0x3a4456, edges: 0x2a2f38, defined: 0x8e1b36 };
 
 /** Грани кубика вида: нормаль, «верх» надписи и подпись */
 const CUBE_FACES: { n: Vec3; up: Vec3; label: string }[] = [
@@ -242,6 +248,15 @@ export class Viewport {
 
   // режим эскиза
   private sketchPlane: SketchPlane | null = null;
+  /** Правится чертёж: модель скрыта, лист белый, сетка подстраивается под масштаб */
+  private drawing = false;
+  private theme: "dark" | "light" = "dark";
+  private axesObj!: THREE.Group;
+  private imageRoot = new THREE.Group();
+  private images = new Map<number, { src: string; mesh: THREE.Mesh }>();
+  /** Вид до входа в чертёж — вернётся при выходе */
+  private savedView: { target: THREE.Vector3; pos: THREE.Vector3; zoom: number } | null = null;
+  private gridKey = "";
   private sketchGrid: THREE.Object3D | null = null;
   private snapTargets: V2[] = [];
   private snapKinds: string[] = [];
@@ -303,7 +318,8 @@ export class Viewport {
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x404650, 1.6));
 
     this.grid = makeGrid(400, 40, this.palette.grid);
-    this.scene.add(this.grid, this.axes(60));
+    this.axesObj = this.axes(60);
+    this.scene.add(this.grid, this.axesObj, this.imageRoot);
     this.scene.add(this.bodiesRoot, this.sketchRoot, this.draftRoot, this.previewRoot, this.handle, this.planeRoot, this.planePreview);
 
     // Один палец — вращение, два — масштаб и сдвиг; мышь: ЛКМ вращение, ПКМ сдвиг
@@ -373,6 +389,7 @@ export class Viewport {
   private frame() {
     this.stepAnimation();
     this.orbit.update();
+    if (this.drawing) this.updatePaperGrid();
     if (this.hoverQueued) {
       this.hover(this.hoverQueued.x, this.hoverQueued.y);
       this.hoverQueued = null;
@@ -416,7 +433,8 @@ export class Viewport {
   // ---------- тема и проекция ----------
 
   setTheme(theme: "dark" | "light") {
-    this.palette = PALETTES[theme];
+    this.theme = theme;
+    this.palette = this.drawing ? PAPER : PALETTES[theme];
     this.renderer.setClearColor(this.palette.bg);
     this.scene.remove(this.grid);
     disposeTree(this.grid);
@@ -425,7 +443,8 @@ export class Viewport {
     this.scene.add(this.grid);
     // Эскизы и тела строятся с цветами темы — сбрасываем кэш
     this.dropCaches();
-    if (this.sketchPlane) this.buildSketchGrid(this.sketchPlane);
+    if (this.drawing) this.gridKey = "";
+    else if (this.sketchPlane) this.buildSketchGrid(this.sketchPlane);
   }
 
   /** Забыть построенные группы тел и эскизов (тема сменилась или WebGL восстановлен) */
@@ -1346,8 +1365,117 @@ export class Viewport {
     this.scene.add(holder);
   }
 
-  enterSketch(pl: SketchPlane) {
+  /** Сетка листа: шаг равен шагу привязки, линии только в видимой области */
+  private updatePaperGrid() {
+    const step = this.snapStep();
+    const ppu = this.pxPerUnit();
+    const el = this.renderer.domElement;
+    const t = this.orbit.target;
+    // Запас в полэкрана: при сдвиге вида сетку не нужно строить каждый кадр
+    const block = Math.max(10, Math.ceil(Math.max(el.clientWidth, el.clientHeight) / ppu / step / 20) * 10);
+    const [ix, iy] = [Math.round(t.x / step / block), Math.round(t.y / step / block)];
+    const key = `${step}:${block}:${ix}:${iy}`;
+    if (key === this.gridKey) return;
+    this.gridKey = key;
+    if (this.sketchGrid) {
+      this.scene.remove(this.sketchGrid);
+      disposeTree(this.sketchGrid);
+    }
+    const g = new THREE.Group();
+    const [cx, cy, half] = [ix * block, iy * block, block * 2];
+    const minor: number[] = [];
+    const major: number[] = [];
+    for (let k = -half; k <= half; k++) {
+      (((cx + k) % 10) ? minor : major).push((cx + k) * step, (cy - half) * step, 0, (cx + k) * step, (cy + half) * step, 0);
+      (((cy + k) % 10) ? minor : major).push((cx - half) * step, (cy + k) * step, 0, (cx + half) * step, (cy + k) * step, 0);
+    }
+    for (const [pos, color, order] of [[minor, this.palette.sketchGrid[1], -10], [major, this.palette.sketchGrid[0], -9]] as const) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+      const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color, depthTest: false, depthWrite: false }));
+      ls.renderOrder = order;
+      ls.frustumCulled = false;
+      g.add(ls);
+    }
+    this.sketchGrid = g;
+    this.scene.add(g);
+  }
+
+  /** Подложки чертежа: текстура загружается один раз, дальше меняются только место и прозрачность */
+  setImages(list: RefImage[]) {
+    for (const [id, it] of this.images) {
+      if (list.some((im) => im.id === id && im.src === it.src)) continue;
+      this.imageRoot.remove(it.mesh);
+      (it.mesh.material as THREE.MeshBasicMaterial).map?.dispose();
+      disposeTree(it.mesh);
+      this.images.delete(id);
+    }
+    list.forEach((im, k) => {
+      let it = this.images.get(im.id);
+      if (!it) {
+        const map = new THREE.TextureLoader().load(im.src);
+        map.colorSpace = THREE.SRGBColorSpace;
+        // Непрозрачный проход со своим смешиванием: полупрозрачные объекты three.js рисует
+        // после всех линий, и подложка закрыла бы чертёж
+        const mat = new THREE.MeshBasicMaterial({
+          map,
+          depthTest: false,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          blending: THREE.CustomBlending,
+          blendSrc: THREE.SrcAlphaFactor,
+          blendDst: THREE.OneMinusSrcAlphaFactor,
+        });
+        it = { src: im.src, mesh: new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat) };
+        this.images.set(im.id, it);
+        this.imageRoot.add(it.mesh);
+      }
+      const { mesh } = it;
+      mesh.visible = !im.hidden;
+      mesh.position.set(im.x, im.y, 0);
+      mesh.scale.set(im.w, im.h, 1);
+      mesh.rotation.z = THREE.MathUtils.degToRad(im.rot);
+      // Над сеткой, но под линиями: сетка не мешает разглядывать фото
+      mesh.renderOrder = -5 + k / 100;
+      (mesh.material as THREE.MeshBasicMaterial).opacity = im.opacity;
+    });
+  }
+
+  /** Модель, её эскизы и плоскости на листе чертежа не видны */
+  private setDrawingMode(on: boolean) {
+    this.drawing = on;
+    for (const o of [this.bodiesRoot, this.sketchRoot, this.planeRoot, this.previewRoot, this.axesObj]) o.visible = !on;
+    this.palette = on ? PAPER : PALETTES[this.theme];
+    this.renderer.setClearColor(this.palette.bg);
+    // Оборудование бывает в десятки метров — дальняя плоскость с запасом
+    this.persp.far = on ? 1e6 : 20000;
+    this.persp.updateProjectionMatrix();
+    this.gridKey = "";
+  }
+
+  /** Видимая часть листа: центр и размеры, мм */
+  visibleRect() {
+    const el = this.renderer.domElement;
+    const ppu = this.pxPerUnit();
+    return { x: this.orbit.target.x, y: this.orbit.target.y, w: el.clientWidth / ppu, h: el.clientHeight / ppu };
+  }
+
+  /** Показать прямоугольник листа целиком (мм), с полями под размеры */
+  fitRect(x0: number, y0: number, x1: number, y1: number) {
+    const el = this.renderer.domElement;
+    const aspect = el.clientWidth / Math.max(1, el.clientHeight);
+    const h = Math.max(y1 - y0, (x1 - x0) / aspect, 10) * 1.25;
+    const c = new THREE.Vector3((x0 + x1) / 2, (y0 + y1) / 2, 0);
+    const dist = h / 2 / Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2));
+    this.flyTo(c, c.clone().add(new THREE.Vector3(0, -dist * 1e-3, dist)), (this.ortho.top - this.ortho.bottom) / h);
+  }
+
+  enterSketch(pl: SketchPlane, drawing = false) {
     this.sketchPlane = pl;
+    if (drawing) {
+      this.savedView = { target: this.orbit.target.clone(), pos: this.camera.position.clone(), zoom: this.ortho.zoom };
+      this.setDrawingMode(true);
+    }
     this.anim = null;
     this.clearHover();
     this.gizmo.detach();
@@ -1361,7 +1489,7 @@ export class Viewport {
     this.flyTo(o, o.clone().addScaledVector(v3(pl.normal), dist).addScaledVector(v3(pl.yDir), -dist * 1e-3));
     // Общая сетка в плоскости XY совпала бы с сеткой эскиза со сдвигом — получалась «двойная» сетка
     this.grid.visible = false;
-    this.buildSketchGrid(pl);
+    if (!drawing) this.buildSketchGrid(pl);
     this.applyXray();
   }
 
@@ -1389,6 +1517,12 @@ export class Viewport {
     }
     this.sketchGrid = null;
     this.grid.visible = true;
+    if (this.drawing) {
+      this.setDrawingMode(false);
+      this.setImages([]);
+      if (this.savedView) this.flyTo(this.savedView.target, this.savedView.pos, this.savedView.zoom);
+      this.savedView = null;
+    }
     clearGroup(this.draftRoot);
     this.setDimLabels([]);
   }
@@ -1411,7 +1545,7 @@ export class Viewport {
   /** Шаг сетки привязки: наименьший «круглый» шаг не мельче ~12 px */
   snapStep() {
     const ppu = this.pxPerUnit();
-    return SNAP_STEPS.find((s) => s * ppu >= 12) ?? 100;
+    return SNAP_STEPS.find((s) => s * ppu >= 12) ?? 1000;
   }
 
   private emitSketch(type: SketchEvent, e: PointerEvent) {
@@ -1461,7 +1595,25 @@ export class Viewport {
     };
     const toV = (pts: V2[]) => pts.map(([x, y]) => new THREE.Vector3(x, y, 0));
     // Всё в черновике рисуется без проверки глубины — эскиз виден и внутри тела
-    v.closed.forEach((p, i) => {
+    const upp = 1 / this.pxPerUnit();
+    if (v.styled)
+      v.closed.forEach((p, i) => {
+        const st = p.style ?? { color: "#111827", width: 0.7, dash: "solid" as const };
+        const pts = outline(p);
+        const loop = isClosed(p) ? [...pts, pts[0]] : pts;
+        const segs = dashSegments(loop, DASHES[st.dash].map((x) => x * PX_PER_MM * upp));
+        const pos = segs.flatMap(([a, b]) => [a[0], a[1], 0, b[0], b[1], 0]);
+        const fat = (color: THREE.ColorRepresentation, linewidth: number, order: number) => {
+          const ln = new LineSegments2(new LineSegmentsGeometry().setPositions(pos), new LineMaterial({ color, linewidth, depthTest: false }));
+          ln.renderOrder = order;
+          ln.frustumCulled = false;
+          add(ln);
+        };
+        if (!pos.length) return;
+        if (v.styled!.picked.includes(i)) fat(0x9cc7ff, st.width * PX_PER_MM + 8, 1);
+        fat(st.color, Math.max(1, st.width * PX_PER_MM), 2);
+      });
+    else v.closed.forEach((p, i) => {
       const pts = outline(p);
       const color = v.defined?.[i] ? this.palette.defined : this.palette.draft;
       if (!isClosed(p)) {
@@ -1664,7 +1816,7 @@ export class Viewport {
   refLines(): [V2, V2][] {
     const pl = this.sketchPlane;
     if (!pl) return [];
-    const L = 1000;
+    const L = this.drawing ? 1e5 : 1000;
     const lines: [V2, V2][] = [
       [[-L, 0], [L, 0]],
       [[0, -L], [0, L]],
@@ -1673,7 +1825,7 @@ export class Viewport {
     const b = new THREE.Vector3();
     const n = v3(pl.normal);
     const o = v3(pl.origin);
-    for (const g of this.groups.values()) {
+    for (const g of this.drawing ? [] : this.groups.values()) {
       const pos = (g.children[1] as THREE.LineSegments).geometry.getAttribute("position");
       for (const eg of g.userData.edgeGroups as { start: number; count: number }[]) {
         if (eg.count !== 2) continue; // только прямые рёбра
@@ -1693,7 +1845,7 @@ export class Viewport {
   planeSnaps(): { points: V2[]; kinds: string[]; lines: [V2, V2][] } {
     const pl = this.sketchPlane;
     const out = { points: [] as V2[], kinds: [] as string[], lines: [] as [V2, V2][] };
-    if (!pl) return out;
+    if (!pl || this.drawing) return out;
     const n = v3(pl.normal);
     const o = v3(pl.origin);
     const v = new THREE.Vector3();
@@ -1830,7 +1982,8 @@ export class Viewport {
   /** Миниатюра для списка проектов (без манипуляторов и предпросмотра) */
   thumbnail(width = 320): string {
     const helper = this.gizmo.getHelper();
-    const hidden = [helper, this.previewRoot, this.draftRoot].filter((o) => o.visible);
+    // Чертёж и есть черновик — на миниатюре он нужен
+    const hidden = [helper, this.previewRoot, ...(this.drawing ? [] : [this.draftRoot])].filter((o) => o.visible);
     hidden.forEach((o) => (o.visible = false));
     // Читаем холст сразу после отрисовки — так не нужен preserveDrawingBuffer
     this.renderer.render(this.scene, this.camera);

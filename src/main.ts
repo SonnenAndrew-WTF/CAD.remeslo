@@ -4,6 +4,7 @@ import {
   CONSTRAINTS,
   ORIGIN,
   angleGeom,
+  isDim,
   lines as conLines,
   entName,
   entityAnchor,
@@ -21,6 +22,23 @@ import {
 import { sketchRegions } from "./regions";
 import { recognize } from "./recognize";
 import { trimAt } from "./trim";
+import {
+  COLORS,
+  DEFAULT_STYLE,
+  SCALES,
+  WIDTHS,
+  bounds,
+  constraintDims,
+  drawingToSvg,
+  inImage,
+  loadImage,
+  refDimsOf,
+  scaleName,
+  sheetScale,
+  svgToPng,
+  type Drawing,
+  type RefImage,
+} from "./drawing";
 import { Viewport, type Dim, type Pick, type PickMode, type ProfileRef, type SubSelection } from "./viewport";
 import * as K from "./kernel";
 import type { Primitive } from "./kernel";
@@ -57,6 +75,7 @@ import {
   snapPointsTyped,
   toWorld,
   translateProfile,
+  type LineStyle,
   type Profile,
   type RefDim,
   type SketchPlane,
@@ -623,7 +642,7 @@ function exportFile(fmt: "stl" | "step") {
 }
 
 // ---------- эскиз ----------
-type Tool = "select" | "line" | "free" | "arc" | "trim" | "rect" | "crect" | "circle" | "ellipse" | "slot" | "axis" | "dim" | "constraint";
+type Tool = "select" | "line" | "free" | "arc" | "trim" | "pick" | "image" | "calib" | "rect" | "crect" | "circle" | "ellipse" | "slot" | "axis" | "dim" | "constraint";
 /** Авто-связь отрезка ломаной, которая ещё рисуется (i = -1 — эта же ломаная) */
 interface PendCon {
   kind: ConstraintKind;
@@ -666,7 +685,7 @@ interface Draft {
   /** Первая точка размера (инструмент «Размер») */
   dimFirst: HandleRef | null;
   /** Режим панели эскиза: рисование или связи и размеры */
-  panel: "draw" | "rel";
+  panel: "draw" | "rel" | "sheet";
   /** Последний инструмент рисования — к нему возвращается режим «Рисование» */
   lastDraw: Tool;
   /** Отрезок, которому только что поставлен размер: касание другого отрезка — угол между ними */
@@ -683,10 +702,28 @@ interface Draft {
   stroke: V2[] | null;
   /** Снимки черновика для «шага назад»: геометрия, связи и размеры вместе */
   undo: string[];
+  /** Правится чертёж, а не эскиз: стили линий, подложки, лист */
+  drawing: DrawingDraft | null;
+}
+interface DrawingDraft {
+  id: number;
+  images: RefImage[];
+  scale: number;
+  /** Стиль для новых линий */
+  style: LineStyle;
+  /** Выбранные фигуры (инструмент «Выбор») и их перетаскивание */
+  picked: number[];
+  move: { from: V2; orig: Map<number, Profile>; hit: number; moved: boolean } | null;
+  /** Подложка, с которой работаем */
+  image: number | null;
+  imageMove: { from: V2; x: number; y: number; moved: boolean } | null;
+  /** Точки калибровки подложки */
+  calib: V2[];
 }
 let draft: Draft | null = null;
 
 const TOOLS: { id: Tool; ico: string; label: string; hint: string }[] = [
+  { id: "pick", ico: "➤", label: "Выбор", hint: "Коснитесь линии, чтобы выбрать её (ещё касание — добавить другую или снять выбор). Цвет, толщина и штрих меняются у выбранных; потяните — переместить." },
   { id: "select", ico: "⬚", label: "Точки", hint: "Тяните точку, чтобы переместить её. Касание точки — выбор: её можно удалить или скруглить угол." },
   { id: "line", ico: "╱", label: "Линия", hint: "Касайтесь точек по очереди. Коснитесь первой точки, чтобы замкнуть контур. Незамкнутые линии сохраняются при смене инструмента. Почти горизонтальный, вертикальный или параллельный отрезок выравнивается сам (значок у отрезка)." },
   { id: "free", ico: "✍", label: "От руки", hint: "Нарисуйте фигуру одним движением — она распознается: линия, ломаная, окружность, эллипс, прямоугольник, треугольник или многоугольник. Концы прилипают к точкам эскиза." },
@@ -701,6 +738,15 @@ const TOOLS: { id: Tool; ico: string; label: string; hint: string }[] = [
   { id: "constraint", ico: "∥", label: "Связи", hint: "Выберите тип связи и коснитесь элементов эскиза. Начало координат и оси X/Y тоже можно выбрать — они неподвижны." },
   { id: "dim", ico: "↔", label: "Размер", hint: "Коснитесь отрезка — длина, окружности или дуги — диаметр. Сразу коснитесь второго отрезка — будет угол между ними (у параллельных — расстояние). Точка, затем ребро тела или ось (зелёные линии) — размер до ребра. Касание числа — изменить, пустое поле — удалить." },
 ];
+
+/** Подсказка инструмента: на чертеже нет тел, к которым можно ставить размер */
+const toolHint = (t: Tool) =>
+  t === "dim"
+    ? draft?.drawing
+      ? "Коснитесь отрезка — длина, окружности или дуги — диаметр. Сразу второй отрезок — угол, у параллельных — расстояние. Две точки по очереди — расстояние между ними, точка и зелёная ось — размер до оси. Касание числа — изменить, пустое поле — удалить."
+      : `${TOOLS.find((x) => x.id === t)!.hint} Две точки по очереди — расстояние между ними.`
+    : TOOLS.find((x) => x.id === t)!.hint;
+const refHint = () => `Теперь коснитесь второй точки${draft?.drawing ? " или оси X/Y (зелёные линии)" : ", ребра тела или оси (зелёные линии)"}`;
 
 function beginSketch() {
   mode = "pickPlane";
@@ -723,9 +769,11 @@ function pickPlane(pick: Pick) {
   startSketch(plane, body.id);
 }
 
-function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Sketch) {
+/** drawing — открыть чертёж (белый лист, стили, подложки) вместо эскиза на плоскости */
+function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Pick2D, drawing?: Drawing) {
   mode = "sketch";
-  view.enterSketch(plane);
+  imageSrc.clear();
+  view.enterSketch(plane, !!drawing);
   draft = {
     sketchId: existing?.id,
     name: existing?.name ?? "",
@@ -738,6 +786,9 @@ function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Sketch)
     conFirst: null,
     autoCon: getPref("autoCon") !== "0",
     undo: [],
+    drawing: drawing
+      ? { id: drawing.id, images: drawing.images, scale: drawing.scale, style: savedStyle(), picked: [], move: null, image: drawing.images[0]?.id ?? null, imageMove: null, calib: [] }
+      : null,
     pend: [],
     autoHint: null,
     stroke: null,
@@ -746,7 +797,7 @@ function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Sketch)
     ortho: draft?.ortho ?? false,
     bodySnaps: { points: [], kinds: [], lines: [] },
     refLines: view.refLines(),
-    tool: "rect",
+    tool: drawing ? "line" : "rect",
     start: null,
     pressStarted: false,
     slotLine: null,
@@ -758,20 +809,28 @@ function startSketch(plane: SketchPlane, hostBodyId?: number, existing?: Sketch)
     dimFirst: null,
     dimLine: null,
     panel: "draw",
-    lastDraw: "rect",
+    lastDraw: drawing ? "line" : "rect",
   };
   // Вершины и рёбра тела в плоскости эскиза — для привязки (после sync: тела уже в сцене)
   refresh();
   draft.bodySnaps = view.planeSnaps();
-  status("Эскиз: рисуйте пальцем или стилусом");
+  status(drawing ? "Чертёж: рисуйте пером, добавьте фото на вкладке «Лист»" : "Эскиз: рисуйте пальцем или стилусом");
+  if (drawing) fitDrawing();
   drawDraft();
 }
 
 /** Запомнить состояние черновика перед правкой — «шаг назад» вернёт его целиком */
 function keepStep(d: Draft) {
-  d.undo.push(JSON.stringify({ profiles: d.profiles, constraints: d.constraints, refDims: d.refDims, poly: d.poly, pend: d.pend }));
+  // Сами картинки (мегабайты) в снимки не кладём — только их положение
+  const images = d.drawing?.images.map(({ src: _, ...im }) => im);
+  if (d.drawing) d.drawing.images.forEach((im) => imageSrc.set(im.id, im.src));
+  d.undo.push(JSON.stringify({ profiles: d.profiles, constraints: d.constraints, refDims: d.refDims, poly: d.poly, pend: d.pend, images, scale: d.drawing?.scale }));
   if (d.undo.length > 150) d.undo.shift();
+  // Чертёж — долгая работа: сохраняется вместе с проектом, не дожидаясь «Готово»
+  if (d.drawing) scheduleSave();
 }
+/** Содержимое подложек по id — для «шага назад» */
+const imageSrc = new Map<number, string>();
 
 function restoreSnap(d: Draft, json: string) {
   const st = JSON.parse(json);
@@ -780,6 +839,14 @@ function restoreSnap(d: Draft, json: string) {
   d.refDims = st.refDims;
   d.poly = st.poly;
   d.pend = st.pend;
+  if (d.drawing) {
+    d.drawing.images = st.images.map((im: Omit<RefImage, "src">) => ({ ...im, src: imageSrc.get(im.id)! }));
+    d.drawing.scale = st.scale;
+    d.drawing.picked = [];
+    d.drawing.calib = [];
+    if (!d.drawing.images.some((im) => im.id === d.drawing!.image)) d.drawing.image = d.drawing.images[0]?.id ?? null;
+    scheduleSave();
+  }
   d.sel = d.dimFirst = d.conFirst = d.drag = null;
   if (d.poly.length && d.tool !== "line") d.tool = "line";
 }
@@ -788,7 +855,7 @@ function restoreSnap(d: Draft, json: string) {
 function keepOpenPoly(d: Draft) {
   if (d.poly.length >= 2) {
     keepStep(d);
-    d.profiles.push({ kind: "path", pts: d.poly });
+    d.profiles.push(withStyle(d, { kind: "path", pts: d.poly }));
     flushPending(d, d.profiles.length - 1, false);
     autoAttach(d, d.profiles.length - 1);
   }
@@ -900,7 +967,12 @@ function snapFree(d: Draft, q: V2): V2 {
 
 function setTool(t: Tool) {
   const d = draft!;
-  d.panel = t === "constraint" || t === "dim" ? "rel" : "draw";
+  d.panel = t === "constraint" || t === "dim" ? "rel" : t === "image" || t === "calib" ? "sheet" : "draw";
+  if (d.drawing) {
+    if (t !== "pick") d.drawing.picked = [];
+    d.drawing.move = d.drawing.imageMove = null;
+    d.drawing.calib = [];
+  }
   if (d.panel === "draw") d.lastDraw = t;
   if (t !== "line") keepOpenPoly(d);
   d.stroke = null;
@@ -915,7 +987,7 @@ function commitProfile(p: Profile, fromPoly = false) {
   const d = draft!;
   // Ломаная уже запомнена по точкам — её замыкание отменяется вместе с последней точкой
   if (!fromPoly) keepStep(d);
-  d.profiles.push(p);
+  d.profiles.push(withStyle(d, p));
   const i = d.profiles.length - 1;
   if (fromPoly) flushPending(d, i, p.kind === "poly");
   autoAttach(d, i);
@@ -931,6 +1003,7 @@ function removeProfileAt(i: number) {
   const shift = (r: EntRef) => (r.i > i ? { ...r, i: r.i - 1 } : r);
   d.constraints = d.constraints.filter((c) => c.a.i !== i && c.b.i !== i).map((c) => ({ ...c, a: shift(c.a), b: shift(c.b) }));
   d.sel = d.dimFirst = d.conFirst = null;
+  if (d.drawing) d.drawing.picked = [];
 }
 
 function deleteSelectedPoint() {
@@ -1059,35 +1132,7 @@ function sketchDims(d: Draft): Dim[] {
     }
   };
   // Размеры готовых фигур не показываем — только нанесённые инструментом «Размер» (это связи)
-  d.constraints.forEach((c, k) => {
-    if (!["length", "diameter", "angle", "distance"].includes(c.kind) || !isValidRef(d.profiles, c.a) || !isValidRef(d.profiles, c.b)) return;
-    const P = d.profiles[c.a.i];
-    if (c.kind === "angle") {
-      const g = angleGeom(lineOf(d.profiles, c.a), lineOf(d.profiles, c.b));
-      if (!g) return;
-      let sw = g.a2 - g.a1;
-      while (sw > Math.PI) sw -= 2 * Math.PI;
-      while (sw <= -Math.PI) sw += 2 * Math.PI;
-      dims.push({ id: `con:${k}`, kind: "angle", c: g.X, r: 46, a0: g.a1, sw, text: `${fmt(c.v ?? (g.angle * 180) / Math.PI)}°`, editable: true });
-      return;
-    }
-    if (c.kind === "distance") {
-      const [a, b] = lineOf(d.profiles, c.a);
-      const [p, q] = lineOf(d.profiles, c.b);
-      const mid: V2 = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
-      dims.push({ id: `con:${k}`, kind: "linear", a: footOnLine(mid, a, b), b: mid, side: 1, offset: 0, text: fmt(c.v ?? 0), editable: true });
-      return;
-    }
-    if (c.kind === "length") {
-      const [a, b] = lineOf(d.profiles, c.a);
-      const side = P.kind === "rect" || (P.kind === "poly" && signedArea(P.pts) > 0) ? -1 : 1;
-      dims.push({ id: `con:${k}`, kind: "linear", a, b, side, text: fmt(c.v ?? dist2(a, b)), editable: true });
-    } else if (P.kind === "circle") dims.push({ id: `con:${k}`, kind: "diameter", c: [P.cx, P.cy], r: P.r, text: `Ø ${fmt(c.v ?? P.r * 2)}`, editable: true });
-    else if (P.kind === "arc") {
-      const g = arcGeom(P);
-      if (g) dims.push({ id: `con:${k}`, kind: "diameter", c: g.c, r: g.r, text: `Ø ${fmt(c.v ?? g.r * 2)}`, editable: true });
-    }
-  });
+  dims.push(...constraintDims(d.profiles, d.constraints), ...refDimsOf(d.profiles, d.refDims));
   const pend = pendingProfile(d);
   if (pend) add(pend, "pending", false);
   const chain = d.cursor && d.poly.length ? [...d.poly, d.cursor] : d.poly;
@@ -1100,16 +1145,12 @@ function sketchDims(d: Draft): Dim[] {
     const o = 16 / ppu;
     dims.push({ id: "autohint", kind: "label", at: [(a[0] + d.cursor[0]) / 2 - o, (a[1] + d.cursor[1]) / 2 + o], text: glyph, editable: false });
   }
-  d.refDims.forEach((r, k) => {
-    const g = refDimGeom(d, r);
-    if (g && g.dist > 1e-6) dims.push({ id: `ref:${k}`, kind: "linear", a: g.Q, b: g.P, side: 1, offset: 0, text: fmt(g.dist), editable: true });
-  });
   // Значки связей у обоих элементов, со сдвигом, чтобы не закрывать точку
   const off = 14 / ppu;
   d.constraints.forEach((c, k) => {
     // Авто-совпадения точек не подписываем — их много, и они очевидны
     if (c.auto && (c.kind === "coincident" || c.kind === "onLine")) return;
-    if (["length", "diameter", "angle", "distance"].includes(c.kind)) return; // это размеры — показаны числом
+    if (isDim(c.kind)) return; // это размеры — показаны числом
     const glyph = CONSTRAINTS.find((x) => x.kind === c.kind)!.glyph;
     for (const [tag, r] of (sameEnt(c.a, c.b) ? [["a", c.a]] : [["a", c.a], ["b", c.b]]) as [string, EntRef][]) {
       const at = entityAnchor(d.profiles, r);
@@ -1163,6 +1204,17 @@ function refDimTarget(d: Draft, k: number): { i: number; value: number; apply: (
     apply: (v) => translateProfile(d.profiles[r.i], dir[0] * (v - g.dist), dir[1] * (v - g.dist)),
     allowZero: true,
   };
+}
+
+/** Расстояние между двумя точками — связь со значением */
+function addPointDim(d: Draft, a: HandleRef, b: HandleRef) {
+  const [ra, rb] = [a, b].map((r): EntRef => ({ i: r.i, e: r.h, t: "pt" }));
+  if (d.constraints.some((c) => c.kind === "ptDistance" && ((sameEnt(c.a, ra) && sameEnt(c.b, rb)) || (sameEnt(c.a, rb) && sameEnt(c.b, ra))))) return toast("Этот размер уже нанесён");
+  const v = dist2(handles(d.profiles[a.i])[a.h], handles(d.profiles[b.i])[b.h]);
+  if (v < 1e-6) return toast("Точки совпадают — расстояние между ними равно нулю");
+  keepStep(d);
+  d.constraints.push({ kind: "ptDistance", a: ra, b: rb, v: +v.toFixed(4) });
+  haptic("tick");
 }
 
 /** Размеры «точка — грань» держат своё значение: профиль сдвигается обратно */
@@ -1394,6 +1446,15 @@ function drawDraft() {
       open.push([...o, o[0]]);
     }
   }
+  const dr = d.drawing;
+  if (dr) {
+    view.setImages(dr.images);
+    if (dr.calib.length) {
+      hl.push(...dr.calib);
+      if (d.cursor) open.push([dr.calib[0], dr.calib[1] ?? d.cursor]);
+    }
+  }
+  drawnScale = view.pxPerUnit();
   view.setDraft({
     closed: d.profiles,
     open,
@@ -1404,10 +1465,12 @@ function drawDraft() {
     selected: hl,
     refLines: d.tool === "dim" ? d.refLines : [],
     hover: d.hoverEnt ?? undefined,
-    defined,
+    // На чертеже цвет выбирает пользователь — бордовым не красим, определённость видна в строке состояния
+    defined: dr ? undefined : defined,
+    styled: dr ? { picked: dr.picked } : undefined,
   });
   // Перетаскиваемый профиль не должен прилипать сам к себе
-  const snapFrom = d.profiles.filter((_, i) => i !== d.drag?.i);
+  const snapFrom = d.profiles.filter((_, i) => i !== d.drag?.i && !dr?.move?.orig.has(i));
   const SNAP_NAMES = { end: "конец", mid: "середина", center: "центр", quad: "квадрант" } as const;
   const typed = snapFrom.flatMap(snapPointsTyped);
   const curves = snapFrom.flatMap((q) => (q.kind === "circle" || q.kind === "ellipse" || q.kind === "slot" ? [outline(q)] : []));
@@ -1423,8 +1486,8 @@ function drawDraft() {
   // Живые размеры в строке состояния
   const autoName: Record<string, string> = { horizontal: "горизонтально", vertical: "вертикально", parallel: "параллельно", perpendicular: "перпендикулярно" };
   if (sketchConflict) status("⚠ Связи или размеры противоречат друг другу — уберите лишнюю (последнюю — «Шаг назад»)");
-  else if (d.tool === "dim" && d.dimFirst) status("Теперь коснитесь ребра тела или оси (зелёные линии)");
-  else if (allDefined && !pend && !d.poly.length && !d.start && !d.slotLine) status("✓ Эскиз полностью определён — у точек нет степеней свободы");
+  else if (d.tool === "dim" && d.dimFirst) status(refHint());
+  else if (allDefined && !pend && !d.poly.length && !d.start && !d.slotLine) status(`✓ ${d.drawing ? "Чертёж" : "Эскиз"} полностью определён — у точек нет степеней свободы`);
   else if (d.autoHint && d.poly.length && d.cursor)
     status(`Авто: ${autoName[d.autoHint.kind]} · отрезок ${fmt(dist2(d.poly[d.poly.length - 1], d.cursor))} мм`);
   else if (d.snapKind && d.cursor && !pend) status(`Привязка: ${d.snapKind} · X ${fmt(d.cursor[0])} Y ${fmt(d.cursor[1])}`);
@@ -1489,6 +1552,7 @@ view.onSketch = (type, p0, hot, raw, snap) => {
   d.snapKind = snap;
   d.hoverEnt = type === "hover" || type === "move" ? (d.drag ? null : entityUnder(d, raw)) : null;
   if (type === "cancel") {
+    if (d.drawing) cancelDrawingMove(d, d.drawing);
     if (d.drag) d.profiles[d.drag.i] = d.drag.orig;
     d.drag = null;
     d.stroke = null;
@@ -1516,6 +1580,8 @@ view.onSketch = (type, p0, hot, raw, snap) => {
       d.drag = null;
       renderProps();
     }
+  } else if (d.drawing && (d.tool === "pick" || d.tool === "image" || d.tool === "calib")) {
+    drawingPointer(d, d.drawing, type, p, raw);
   } else if (d.tool === "free") {
     const unit = 1 / view.pxPerUnit();
     if (type === "down") d.stroke = [raw];
@@ -1539,10 +1605,13 @@ view.onSketch = (type, p0, hot, raw, snap) => {
     if (type === "up") {
       const hit = nearestHandle(d, raw, 14);
       const line = !hit && d.dimFirst ? nearestRefLine(d, raw) : null;
-      if (hit) {
+      if (hit && d.dimFirst && (hit.i !== d.dimFirst.i || hit.h !== d.dimFirst.h)) {
+        addPointDim(d, d.dimFirst, hit);
+        d.dimFirst = d.dimLine = null;
+      } else if (hit) {
         d.dimFirst = hit;
         d.dimLine = null;
-        status("Теперь коснитесь ребра тела или оси (зелёные линии)");
+        status(refHint());
       } else if (line && d.dimFirst) {
         keepStep(d);
         const r: RefDim = { ...d.dimFirst, ref: line };
@@ -1611,10 +1680,11 @@ function trimTap(d: Draft, raw: V2) {
   const res = trimAt(d.profiles, raw, 16 / view.pxPerUnit());
   if (!res) return toast("Коснитесь линии, окружности или дуги");
   keepStep(d);
+  const { style } = d.profiles[res.index];
   // Номера точек фигуры меняются — её связи и размеры снимаются; остатки — новые фигуры
   removeProfileAt(res.index);
   for (const part of res.parts) {
-    d.profiles.push(part);
+    d.profiles.push(style ? { ...part, style } : part);
     autoAttach(d, d.profiles.length - 1);
   }
   haptic("tick");
@@ -1703,6 +1773,7 @@ function closePoly() {
 function finishSketch() {
   const d = draft!;
   keepOpenPoly(d);
+  if (d.drawing) return finishDrawing();
   exitSketchMode();
   if (!d.profiles.length) {
     if (d.sketchId) doc.change({ removeSketches: [d.sketchId] });
@@ -1733,7 +1804,16 @@ function finishSketch() {
     status("Контуры пересекаются — коснитесь областей, которые нужно вытянуть (можно несколько)");
 }
 
-function cancelSketch() {
+async function cancelSketch() {
+  const d = draft;
+  if (d?.drawing) {
+    if (d.undo.length && !(await uiConfirm("Закрыть чертёж без сохранения? Все изменения с момента открытия пропадут.", "Не сохранять", true))) return;
+    if (draft !== d) return;
+    exitSketchMode();
+    // Автосохранение могло записать черновик — возвращаем прежнюю версию
+    scheduleSave();
+    return refresh();
+  }
   exitSketchMode();
   refresh();
 }
@@ -1753,6 +1833,368 @@ function deleteProfile(ref: ProfileRef) {
   const refDims = (sk.refDims ?? []).filter((r) => r.i !== ref.index).map((r) => (r.i > ref.index ? { ...r, i: r.i - 1 } : r));
   if (profiles.length) doc.change({ sketches: [{ ...sk, profiles, refDims }] });
   else doc.change({ removeSketches: [sk.id] });
+}
+
+// ---------- чертежи ----------
+/** Общее у эскиза и чертежа: с чего начинается черновик */
+type Pick2D = { id?: number; name: string; profiles: Profile[]; refDims?: RefDim[]; constraints?: Constraint[] };
+/** Масштаб вида, при котором нарисован черновик: штрихи и размеры зависят от него */
+let drawnScale = 0;
+
+function savedStyle(): LineStyle {
+  try {
+    return { ...DEFAULT_STYLE, ...JSON.parse(getPref("lineStyle") ?? "{}") };
+  } catch {
+    return { ...DEFAULT_STYLE };
+  }
+}
+
+/** Новая фигура чертежа получает текущий стиль; ось — тонкая штрихпунктирная, как принято на чертежах */
+function withStyle(d: Draft, p: Profile): Profile {
+  if (!d.drawing || p.style) return p;
+  const st = d.drawing.style;
+  return { ...p, style: p.kind === "axis" ? { color: st.color, width: 0.25, dash: "dashdot" } : { ...st } };
+}
+
+function startDrawing(existing?: Drawing) {
+  const dr: Drawing = existing ?? { id: doc.newId(), name: `Чертёж ${doc.drawings.length + 1}`, profiles: [], constraints: [], refDims: [], images: [], scale: 0 };
+  startSketch(STD_PLANES.XY, undefined, dr, dr);
+}
+
+/** Команда «Чертёж»: первый создаётся сразу, дальше — выбор из списка */
+function openDrawings() {
+  if (!doc.drawings.length) return startDrawing();
+  showMenu($("[data-cmd=drawing]"), [...doc.drawings.map((dr): [string, () => void] => [`📐 ${dr.name}`, () => startDrawing(dr)]), ["＋ Новый чертёж", () => startDrawing()]]);
+}
+
+/** Чертёж в текущем состоянии черновика; null — чертёж не открыт или пуст */
+function currentDrawing(): Drawing | null {
+  const d = draft;
+  if (!d?.drawing) return null;
+  if (!d.profiles.length && !d.drawing.images.length && !doc.getDrawing(d.drawing.id)) return null;
+  return {
+    id: d.drawing.id,
+    name: d.name,
+    profiles: d.profiles,
+    constraints: d.constraints.filter((c) => isValidRef(d.profiles, c.a) && isValidRef(d.profiles, c.b)),
+    refDims: d.refDims,
+    images: d.drawing.images,
+    scale: d.drawing.scale,
+  };
+}
+
+function finishDrawing() {
+  const dr = currentDrawing();
+  const old = dr && doc.getDrawing(dr.id);
+  if (dr) lastDrawingThumb = view.thumbnail();
+  exitSketchMode();
+  if (!dr) return refresh();
+  if (old && JSON.stringify(old) === JSON.stringify(dr)) return refresh();
+  doc.action = old ? "Правка чертежа" : "Чертёж";
+  doc.change({ drawings: [dr] });
+  doc.action = undefined;
+  toast(`Чертёж «${dr.name}» сохранён`);
+}
+
+async function renameDrawing(id: number) {
+  const v = await uiPrompt("Название чертежа", doc.getDrawing(id)?.name ?? "");
+  const cur = doc.getDrawing(id);
+  if (cur && v && v !== cur.name) doc.change({ drawings: [{ ...cur, name: v }] });
+}
+
+function fitDrawing() {
+  const d = draft;
+  if (!d?.drawing) return;
+  // Пустой лист — примерно A4 в натуральную величину
+  view.fitRect(...(bounds(d.profiles, d.drawing.images) ?? [-150, -105, 150, 105]));
+}
+
+/** Ближайшая к точке фигура чертежа */
+function profileNear(d: Draft, raw: V2, px = 16): number {
+  let best = -1;
+  let bestD = px / view.pxPerUnit();
+  d.profiles.forEach((p, i) => {
+    const o = outline(p);
+    const loop = isClosed(p) ? [...o, o[0]] : o;
+    for (let k = 0; k + 1 < loop.length; k++) {
+      const dd = dist2(raw, closestOnSegment(raw, loop[k], loop[k + 1]));
+      if (dd < bestD) [best, bestD] = [i, dd];
+    }
+  });
+  return best;
+}
+
+const activeImage = (dr: DrawingDraft) => dr.images.find((im) => im.id === dr.image);
+function patchImage(dr: DrawingDraft, id: number, patch: Partial<RefImage>) {
+  dr.images = dr.images.map((im) => (im.id === id ? { ...im, ...patch } : im));
+}
+
+function cancelDrawingMove(d: Draft, dr: DrawingDraft) {
+  dr.move?.orig.forEach((p, i) => (d.profiles[i] = p));
+  const im = activeImage(dr);
+  if (dr.imageMove && im) patchImage(dr, im.id, { x: dr.imageMove.x, y: dr.imageMove.y });
+  if (dr.move?.moved || dr.imageMove?.moved) d.undo.pop();
+  dr.move = dr.imageMove = null;
+}
+
+/** Инструменты, которых нет в эскизе: выбор фигур, перенос подложки, её калибровка */
+function drawingPointer(d: Draft, dr: DrawingDraft, type: string, p: V2, raw: V2) {
+  const slop = 6 / view.pxPerUnit();
+  if (d.tool === "pick") {
+    if (type === "down") {
+      const hit = profileNear(d, raw);
+      const set = hit < 0 ? [] : dr.picked.includes(hit) ? dr.picked : [hit];
+      dr.move = { from: raw, hit, moved: false, orig: new Map(set.map((i) => [i, d.profiles[i]])) };
+    } else if (type === "move" && dr.move && dr.move.hit >= 0) {
+      const m = dr.move;
+      if (!m.moved && dist2(raw, m.from) < slop) return;
+      if (!m.moved) {
+        keepStep(d);
+        m.moved = true;
+        if (!dr.picked.includes(m.hit)) dr.picked = [m.hit];
+      }
+      const s = view.gridSnap ? view.snapStep() : 0.01;
+      const [dx, dy] = [0, 1].map((k) => Math.round((raw[k] - m.from[k]) / s) * s);
+      m.orig.forEach((q, i) => (d.profiles[i] = translateProfile(q, dx, dy)));
+    } else if (type === "up" && dr.move) {
+      const { hit, moved } = dr.move;
+      dr.move = null;
+      if (moved) return;
+      dr.picked = hit < 0 ? [] : dr.picked.includes(hit) ? dr.picked.filter((i) => i !== hit) : [...dr.picked, hit];
+      if (hit >= 0) haptic("tick");
+    }
+  } else if (d.tool === "image") {
+    if (type === "down") {
+      const im = [...dr.images].reverse().find((x) => !x.hidden && inImage(x, raw));
+      if (!im) return;
+      dr.image = im.id;
+      dr.imageMove = { from: raw, x: im.x, y: im.y, moved: false };
+    } else if (type === "move" && dr.imageMove) {
+      const m = dr.imageMove;
+      if (!m.moved && dist2(raw, m.from) < slop) return;
+      if (!m.moved) keepStep(d);
+      m.moved = true;
+      patchImage(dr, dr.image!, { x: m.x + raw[0] - m.from[0], y: m.y + raw[1] - m.from[1] });
+    } else if (type === "up") dr.imageMove = null;
+  } else if (type === "up") {
+    dr.calib.push(raw);
+    if (dr.calib.length === 2) finishCalib(d, dr);
+    else status("Коснитесь второй точки — на другом конце известного размера");
+  }
+}
+
+/** Подложка масштабируется так, чтобы отрезок между двумя точками получил заданную длину */
+async function finishCalib(d: Draft, dr: DrawingDraft) {
+  const [a, b] = dr.calib;
+  const len = dist2(a, b);
+  const answer = len > 1e-6 ? await uiPrompt("Настоящее расстояние между точками, мм", fmt(len), "Задать масштаб") : null;
+  if (draft !== d) return;
+  dr.calib = [];
+  const real = answer === null ? null : evalExpr(answer);
+  const im = activeImage(dr);
+  if (real && real > 0 && im) {
+    keepStep(d);
+    const k = real / len;
+    // Первая точка остаётся на месте
+    patchImage(dr, im.id, { w: im.w * k, h: im.h * k, x: a[0] + (im.x - a[0]) * k, y: a[1] + (im.y - a[1]) * k });
+    setTool("image");
+    fitDrawing();
+    toast(`Масштаб подложки задан: ${fmt(real)} мм`);
+    return;
+  }
+  if (answer !== null) toast("Не понял число — пример: 1200, 2.5м", true);
+  drawDraft();
+}
+
+function addReferenceImage() {
+  const input = el("input", { type: "file", accept: "image/*" });
+  input.addEventListener("change", async () => {
+    const f = input.files?.[0];
+    const d = draft;
+    if (!f || !d?.drawing) return;
+    try {
+      const { src, w, h } = await loadImage(f);
+      if (draft !== d) return;
+      const dr = d.drawing;
+      const v = view.visibleRect();
+      const k = Math.min((v.w * 0.7) / w, (v.h * 0.7) / h);
+      keepStep(d);
+      const id = Math.max(0, ...imageSrc.keys(), ...dr.images.map((im) => im.id)) + 1;
+      imageSrc.set(id, src);
+      dr.images = [...dr.images, { id, name: f.name.replace(/\.[^.]+$/, ""), src, x: v.x, y: v.y, w: w * k, h: h * k, rot: 0, opacity: 0.6 }];
+      dr.image = id;
+      setTool("image");
+      toast("Подложка добавлена. Задайте её масштаб по двум точкам");
+    } catch (err) {
+      console.error(err);
+      toast("Не удалось прочитать изображение", true);
+    }
+  });
+  input.click();
+}
+
+/** Сменить стиль: у выбранных фигур и для следующих линий */
+function setLineStyle(patch: Partial<LineStyle>) {
+  const d = draft;
+  if (!d?.drawing) return;
+  const dr = d.drawing;
+  dr.style = { ...dr.style, ...patch };
+  setPref("lineStyle", JSON.stringify(dr.style));
+  if (dr.picked.length) {
+    keepStep(d);
+    for (const i of dr.picked) d.profiles[i] = { ...d.profiles[i], style: { ...(d.profiles[i].style ?? DEFAULT_STYLE), ...patch } };
+  }
+  renderProps();
+  drawDraft();
+}
+
+function deletePicked() {
+  const d = draft;
+  if (!d?.drawing?.picked.length) return;
+  keepStep(d);
+  for (const i of [...d.drawing.picked].sort((a, b) => b - a)) removeProfileAt(i);
+  renderProps();
+  drawDraft();
+}
+
+async function exportDrawing(dr: Drawing, kind: "svg" | "png") {
+  const out = drawingToSvg(dr, { dims: getPref("svgDims") !== "0", images: getPref("svgImages") === "1" });
+  if (!out) return toast("Чертёж пуст — нечего экспортировать");
+  try {
+    const blob = kind === "svg" ? new Blob([out.svg], { type: "image/svg+xml" }) : await svgToPng(out);
+    await download(blob, `${fileSafe(dr.name)}.${kind}`, `${kind.toUpperCase()}, масштаб ${scaleName(sheetScale(dr))}`);
+  } catch (err) {
+    console.error(err);
+    toast("Не удалось экспортировать чертёж", true);
+  }
+}
+
+/** Цвет, толщина и тип линии */
+function renderStyleBox(d: Draft, dr: DrawingDraft): HTMLElement {
+  const box = el("div");
+  const st = dr.picked.length ? (d.profiles[dr.picked[0]]?.style ?? DEFAULT_STYLE) : dr.style;
+  const colors = el("div", { className: "swatches" });
+  for (const [c, name] of COLORS) {
+    const b = el("button", { className: st.color === c ? "on" : "", title: name });
+    b.setAttribute("aria-label", name);
+    b.style.setProperty("--c", c);
+    b.addEventListener("click", () => setLineStyle({ color: c }));
+    colors.append(b);
+  }
+  const custom = el("label", { className: COLORS.some(([c]) => c === st.color) ? "custom" : "custom on", title: "Свой цвет" });
+  const picker = el("input", { type: "color", value: st.color });
+  picker.setAttribute("aria-label", "Свой цвет");
+  picker.addEventListener("change", () => setLineStyle({ color: picker.value }));
+  custom.style.setProperty("--c", st.color);
+  custom.append(picker);
+  colors.append(custom);
+
+  const widths = el("div", { className: "widths" });
+  for (const w of WIDTHS) {
+    const b = el("button", { className: st.width === w ? "on" : "", title: `Толщина ${fmt(w)} мм` }, el("i"), fmt(w));
+    b.style.setProperty("--w", `${Math.max(1, w * 4)}px`);
+    b.addEventListener("click", () => setLineStyle({ width: w }));
+    widths.append(b);
+  }
+  box.append(
+    el("p", { className: "hint two-lines", textContent: dr.picked.length ? `Стиль выбранных линий (${dr.picked.length})` : "Стиль новых линий. Чтобы изменить готовые — «Выбор» и касание линии." }),
+    colors,
+    widths,
+    numberField("Толщина, мм", st.width, (v) => (v > 0 && v <= 20 ? setLineStyle({ width: v }) : (toast("Толщина — от 0 до 20 мм", true), renderProps()))),
+    segmented([["solid", "Сплошная"], ["dash", "Штрих"], ["dashdot", "Осевая"]], st.dash, (v) => setLineStyle({ dash: v as LineStyle["dash"] })),
+  );
+  if (dr.picked.length) box.append(buttonRow(["Удалить выбранное", deletePicked], ["Снять выбор", () => ((dr.picked = []), renderProps(), drawDraft())]));
+  return box;
+}
+
+/** Вкладка «Лист»: подложки, масштаб, экспорт */
+function renderSheetPanel(root: HTMLElement, d: Draft, dr: DrawingDraft) {
+  const imgBox = el("div");
+  imgBox.append(buttonRow(["🖼 Добавить изображение", addReferenceImage]));
+  for (const im of dr.images) {
+    const on = im.id === dr.image;
+    const eye = el("button", { textContent: im.hidden ? "◌" : "👁", title: im.hidden ? "Показать" : "Скрыть" });
+    eye.addEventListener("click", (e) => {
+      e.stopPropagation();
+      keepStep(d);
+      patchImage(dr, im.id, { hidden: !im.hidden });
+      renderProps();
+      drawDraft();
+    });
+    const del = el("button", { textContent: "✕", title: "Удалить подложку" });
+    del.addEventListener("click", (e) => {
+      e.stopPropagation();
+      keepStep(d);
+      dr.images = dr.images.filter((x) => x.id !== im.id);
+      if (on) dr.image = dr.images[0]?.id ?? null;
+      renderProps();
+      drawDraft();
+    });
+    const head = el("div", { className: "prof-head" }, el("span", { className: "img-name", textContent: im.name }), eye, del);
+    head.addEventListener("click", () => {
+      dr.image = im.id;
+      setTool("image");
+    });
+    const card = el("div", { className: `prof${on ? " sel" : ""}` }, head);
+    if (on) {
+      const set = (patch: Partial<RefImage>) => {
+        keepStep(d);
+        patchImage(dr, im.id, patch);
+        renderProps();
+        drawDraft();
+      };
+      const size = (v: number, k: number) => (v > 0 ? set({ w: im.w * k, h: im.h * k }) : (toast("Размер должен быть больше нуля", true), renderProps()));
+      const op = el("input", { type: "range", min: "5", max: "100", value: String(Math.round(im.opacity * 100)) });
+      op.setAttribute("aria-label", "Непрозрачность подложки");
+      let kept = false;
+      op.addEventListener("input", () => {
+        // Всё движение ползунка — один шаг отмены
+        if (!kept) keepStep(d);
+        kept = true;
+        patchImage(dr, im.id, { opacity: Number(op.value) / 100 });
+        drawDraft();
+      });
+      op.addEventListener("change", () => (kept = false));
+      const calib = el("button", { className: d.tool === "calib" ? "primary" : "", textContent: "⤡ Масштаб по двум точкам" });
+      calib.addEventListener("click", () => setTool(d.tool === "calib" ? "image" : "calib"));
+      card.append(
+        el("div", { className: "row" }, calib),
+        el("p", { className: "hint", textContent: d.tool === "calib" ? "Коснитесь двух точек на фото, расстояние между которыми известно, и введите его." : "Тяните фото, чтобы сдвинуть. Рисовать поверх можно на вкладке «Линии» — фото не сдвинется." }),
+        el("div", { className: "field" }, el("label", { textContent: "Непрозрачность" }), op),
+        numberField("Ширина, мм", im.w, (v) => size(v, v / im.w)),
+        numberField("Высота, мм", im.h, (v) => size(v, v / im.h)),
+        numberField("Поворот, °", im.rot, (v) => set({ rot: v })),
+      );
+    }
+    imgBox.append(card);
+  }
+  if (!dr.images.length) imgBox.append(el("p", { className: "hint", textContent: "Фото или скан оборудования ляжет под линии. Задайте ему масштаб по известному размеру — и обводите в миллиметрах." }));
+  root.append(section("dr-images", `Подложка (${dr.images.length})`, true, imgBox));
+
+  const out = el("div");
+  const auto = sheetScale({ profiles: d.profiles, scale: 0 });
+  const check = (label: string, pref: string, on: boolean) => {
+    const c = el("input", { type: "checkbox", checked: on });
+    c.addEventListener("change", () => setPref(pref, c.checked ? "1" : "0"));
+    return el("label", { className: "check" }, c, label);
+  };
+  const save = (kind: "svg" | "png") => () => {
+    const cur = currentDrawing();
+    if (cur) exportDrawing(cur, kind);
+    else toast("Чертёж пуст — нечего экспортировать");
+  };
+  out.append(
+    selectField("Масштаб листа", [["0", `Авто (${scaleName(auto)})`], ...SCALES.map((x): [string, string] => [String(x), scaleName(x)])], String(dr.scale), (v) => {
+      keepStep(d);
+      dr.scale = Number(v);
+      renderProps();
+    }),
+    check("Размеры", "svgDims", getPref("svgDims") !== "0"),
+    check("Подложка", "svgImages", getPref("svgImages") === "1"),
+    buttonRow(["⇩ SVG", save("svg"), "primary"], ["⇩ PNG", save("png")]),
+    el("p", { className: "hint", textContent: "Толщина линий и высота цифр — в миллиметрах листа, от масштаба не зависят. «Авто» подбирает масштаб под A4." }),
+  );
+  root.append(section("dr-export", "Лист и экспорт", true, out));
 }
 
 // ---------- вытягивание ----------
@@ -2474,6 +2916,7 @@ const commands: Record<string, () => void> = {
   "pick-face": () => setPickMode("face"),
   "pick-edge": () => setPickMode("edge"),
   sketch: beginSketch,
+  drawing: openDrawings,
   plane: beginPlane,
   box: () => {
     view.setBoxSelect(!view.boxSelect);
@@ -2495,7 +2938,7 @@ const commands: Record<string, () => void> = {
   delete: remove,
   undo: () => (mode === "sketch" ? stepBack() : doc.undo()),
   redo: () => doc.redo(),
-  fit: () => view.fit(),
+  fit: () => (draft?.drawing ? fitDrawing() : view.fit()),
   stl: () => exportFile("stl"),
   step: () => exportFile("step"),
 };
@@ -2539,6 +2982,7 @@ window.addEventListener("keydown", (e) => {
     if (mod && k === "z") stepBack();
     else if (k === "o") toggleOrtho();
     else if ((k === "delete" || k === "backspace") && draft?.sel) deleteSelectedPoint();
+    else if ((k === "delete" || k === "backspace") && draft?.drawing) deletePicked();
     else if (k === "escape") draft?.start || draft?.poly.length ? stepBack() : cancelSketch();
     else if (k === "enter") finishSketch();
     return;
@@ -2770,7 +3214,7 @@ function renderConstraintSection(root: HTMLElement, d: Draft) {
   dimBtn.addEventListener("click", () => setTool("dim"));
   grid.append(dimBtn);
   root.append(grid);
-  if (d.tool === "dim") root.append(el("p", { className: "hint", textContent: TOOLS.find((t) => t.id === "dim")!.hint }));
+  if (d.tool === "dim") root.append(el("p", { className: "hint", textContent: toolHint("dim") }));
   else if (d.tool === "constraint") root.append(el("p", { className: "hint", textContent: CONSTRAINTS.find((c) => c.kind === d.conKind)!.hint }));
   else root.append(el("p", { className: "hint", textContent: "Выберите тип связи и коснитесь элементов эскиза." }));
   d.constraints.forEach((c, k) => {
@@ -2791,7 +3235,7 @@ function renderConstraintSection(root: HTMLElement, d: Draft) {
 
 /** Нанесённые размеры с удалением */
 function renderDimSection(root: HTMLElement, d: Draft) {
-  const list = d.constraints.map((c, k) => ({ c, k })).filter(({ c }) => ["length", "diameter", "angle", "distance"].includes(c.kind));
+  const list = d.constraints.map((c, k) => ({ c, k })).filter(({ c }) => isDim(c.kind));
   if (!list.length) return;
   for (const { c, k } of list) {
     const del = el("button", { textContent: "✕", title: "Удалить размер" });
@@ -2804,6 +3248,7 @@ function renderDimSection(root: HTMLElement, d: Draft) {
     const text =
       c.kind === "length" ? `↔ ${fmt(c.v ?? 0)} мм — отрезок, ${entName(c.a)}`
       : c.kind === "angle" ? `∠ ${fmt(c.v ?? 0)}° — ${entName(c.a)} и ${entName(c.b)}`
+      : c.kind === "ptDistance" ? `↔ ${fmt(c.v ?? 0)} мм — между точками, ${entName(c.a)} и ${entName(c.b)}`
       : c.kind === "distance" ? `↕ ${fmt(c.v ?? 0)} мм — ${entName(c.a)} и ${entName(c.b)}`
       : `Ø ${fmt(c.v ?? 0)} мм — ${entName(c.a)}`;
     root.append(el("div", { className: "prof" }, el("div", { className: "prof-head" }, text, del)));
@@ -2827,23 +3272,31 @@ function renderSketchPanel(root: HTMLElement) {
   // Два режима: рисование фигур или связи и размеры (у каждого свои инструменты)
   root.append(
     segmented(
-      [
-        ["draw", "✎ Рисование"],
-        ["rel", "∥ Связи и размеры"],
-      ],
+      d.drawing
+        ? [
+            ["draw", "✎ Линии"],
+            ["rel", "↔ Размеры"],
+            ["sheet", "🖼 Лист"],
+          ]
+        : [
+            ["draw", "✎ Рисование"],
+            ["rel", "∥ Связи и размеры"],
+          ],
       d.panel,
       (v) => setSketchPanel(d, v as Draft["panel"]),
     ),
   );
   if (d.panel === "rel") return renderRelPanel(root, d);
+  if (d.drawing && d.panel === "sheet") return renderSheetPanel(root, d, d.drawing);
+  if (d.drawing) root.append(section("dr-style", "Цвет и толщина", true, renderStyleBox(d, d.drawing)));
   const tools = el("div", { className: "tools" });
-  for (const t of TOOLS.filter((x) => x.id !== "constraint" && x.id !== "dim")) {
+  for (const t of TOOLS.filter((x) => x.id !== "constraint" && x.id !== "dim" && (x.id !== "pick" || d.drawing))) {
     const b = el("button", { className: d.tool === t.id ? "on" : "", title: t.label }, el("span", { className: "ico", textContent: t.ico }), t.label);
     b.addEventListener("click", () => setTool(t.id));
     tools.append(b);
   }
   const toolsBox = el("div");
-  toolsBox.append(tools, el("p", { className: "hint", textContent: TOOLS.find((t) => t.id === d.tool)!.hint }));
+  toolsBox.append(tools, el("p", { className: "hint", textContent: toolHint(d.tool) }));
   const orthoBtn = el("button", { className: d.ortho ? "on" : "", textContent: "⊾ Орто", title: "Ортогональный режим (O): отрезки строго по горизонтали/вертикали" });
   orthoBtn.addEventListener("click", () => toggleOrtho());
   const autoBtn = el("button", {
@@ -2889,9 +3342,9 @@ function renderSketchPanel(root: HTMLElement) {
 /** Переключить режим панели эскиза; инструмент меняется вместе с ним */
 function setSketchPanel(d: Draft, v: Draft["panel"]) {
   if (d.panel === v) return;
-  if (v === "rel" && d.tool !== "constraint" && d.tool !== "dim") d.lastDraw = d.tool;
   d.panel = v;
-  setTool(v === "rel" ? "constraint" : d.lastDraw);
+  // На чертеже главное на этой вкладке — размеры, в эскизе — связи
+  setTool(v === "rel" ? (d.drawing ? "dim" : "constraint") : v === "sheet" ? "image" : d.lastDraw);
 }
 
 /** Режим «Связи и размеры»: типы связей, размеры, их списки */
@@ -3284,7 +3737,7 @@ function rowMenuButton(items: () => [string, () => void, string?][]) {
 }
 
 function renderTree() {
-  const n = doc.bodies.length + doc.sketches.length + doc.planes.length;
+  const n = doc.bodies.length + doc.sketches.length + doc.planes.length + doc.drawings.length;
   $("#tree-count").textContent = n ? `(${n})` : "";
   const ul = $("#body-list");
   ul.innerHTML = "";
@@ -3338,6 +3791,28 @@ function renderTree() {
     pl.append(li);
   }
 
+  const dl = $("#drawing-list");
+  dl.innerHTML = "";
+  $("#drawing-head").style.display = doc.drawings.length ? "" : "none";
+  for (const dr of doc.drawings) {
+    const li = el(
+      "li",
+      {},
+      el("span", { textContent: "📐" }),
+      el("span", { className: "name", textContent: dr.name }),
+      rowMenuButton(() => [
+        ["Открыть", () => startDrawing(dr)],
+        ["Переименовать", () => renameDrawing(dr.id)],
+        ["Копировать", () => doc.change({ drawings: [{ ...dr, id: doc.newId(), name: `${dr.name} (копия)` }] })],
+        ["Сохранить SVG", () => exportDrawing(dr, "svg")],
+        ["Сохранить PNG", () => exportDrawing(dr, "png")],
+        ["Удалить", () => doc.change({ removeDrawings: [dr.id] }), "danger"],
+      ]),
+    );
+    li.addEventListener("click", () => startDrawing(dr));
+    dl.append(li);
+  }
+
   const sl = $("#sketch-list");
   sl.innerHTML = "";
   $("#sketch-head").style.display = doc.sketches.length ? "" : "none";
@@ -3370,6 +3845,7 @@ function refresh() {
   // id граней/рёбер относятся к конкретной версии тела (после undo/операции — сброс)
   if (sub && doc.get(sub.bodyId) !== sub.body) sub = null;
   $("#app").classList.toggle("sketching", mode !== "normal");
+  $("#app").classList.toggle("drawing", !!draft?.drawing);
   const toolPick = mode === "plane" ? planeToolPickMode() : mode === "pickAxis" ? "edge" : null;
   view.pickMode = toolPick ?? (mode === "pickPlane" ? "face" : pickMode);
   view.lockedPickable = mode === "pickPlane" || mode === "plane" || mode === "pickAxis";
@@ -3452,6 +3928,7 @@ function isPlanar(bodyId: number, faceId: number): boolean {
 type Tool3 = [cmd: string, ico: string, label: string, need?: number];
 const TOOL_GROUPS: { id: string; label: string; tools: Tool3[] }[] = [
   { id: "sketch", label: "Эскиз", tools: [["sketch", "✎", "Эскиз"], ["plane", "▱", "Плоскость"]] },
+  { id: "drawing", label: "Чертёж", tools: [["drawing", "📐", "Чертёж"]] },
   { id: "bodies", label: "Тела", tools: [["cube", "▣", "Куб"], ["cylinder", "⬭", "Цилиндр"], ["sphere", "●", "Сфера"]] },
   { id: "bool", label: "Булевы", tools: [["union", "∪", "Объединить", 2], ["subtract", "∖", "Вычесть", 2], ["intersect", "∩", "Пересечь", 2]] },
   {
@@ -3718,7 +4195,11 @@ function positionCtxBar() {
   ctxBar.style.transform = `translate(${x.toFixed(0)}px, ${y.toFixed(0)}px)`;
   ctxBar.style.visibility = sp.visible ? "" : "hidden";
 }
-view.onFrame = positionCtxBar;
+view.onFrame = () => {
+  positionCtxBar();
+  // Штрихи, размеры и ручки чертежа — постоянного экранного размера: после щипка перерисовываем
+  if (draft?.drawing && Math.abs(view.pxPerUnit() / drawnScale - 1) > 0.02) drawDraft();
+};
 
 /** Открыть правую панель и прокрутить к разделу */
 function showPanelSection(title: string) {
@@ -3818,6 +4299,7 @@ let dirty = false;
 let loading = false;
 let saveTimer = 0;
 let saving: Promise<void> = Promise.resolve();
+let lastDrawingThumb = "";
 
 function remember(id: string) {
   try {
@@ -3854,13 +4336,16 @@ function saveNow(): Promise<void> {
   dirty = false;
   let data: string;
   try {
-    data = serialize(doc, projectName);
+    data = serialize(doc, projectName, currentDrawing());
   } catch (err) {
     console.error(err);
     setSaveState("Ошибка сохранения");
     return saving;
   }
-  const meta = { id: projectId, name: projectName, updated: Date.now(), thumb: view.thumbnail() };
+  // В проекте только из чертежей 3D-вид пуст — на миниатюре остаётся последний чертёж
+  if (draft?.drawing) lastDrawingThumb = view.thumbnail();
+  const onlyDrawings = doc.drawings.length > 0 && !doc.bodies.length && !doc.sketches.length;
+  const meta = { id: projectId, name: projectName, updated: Date.now(), thumb: (onlyDrawings && lastDrawingThumb) || view.thumbnail() };
   setSaveState("Сохранение…");
   saving = saving
     .then(() => S.saveProject(meta, data))
@@ -3882,7 +4367,7 @@ document.addEventListener("visibilitychange", () => document.visibilityState ===
 window.addEventListener("pagehide", () => saveNow());
 
 /** Содержимое проекта без имени */
-type Content = { bodies: Body[]; sketches: Sketch[]; nextId: number; planes?: RefPlane[] };
+type Content = { bodies: Body[]; sketches: Sketch[]; nextId: number; planes?: RefPlane[]; drawings?: Drawing[] };
 
 function applyLoaded(id: string, name: string, p: Content) {
   if (mode !== "normal") exitSketchMode();
@@ -3895,7 +4380,8 @@ function applyLoaded(id: string, name: string, p: Content) {
   loading = true;
   if (mode === "plane") exitPlaneTool();
   selPlane = null;
-  doc.load(p.bodies, p.sketches, p.nextId, p.planes ?? []);
+  lastDrawingThumb = "";
+  doc.load(p.bodies, p.sketches, p.nextId, p.planes ?? [], p.drawings ?? []);
   loading = false;
   $("#project-name").textContent = name;
   setSaveState("Сохранено");
@@ -3941,7 +4427,7 @@ const fileSafe = (name: string) => name.replace(/[\\/:*?"<>|]+/g, "_").trim() ||
 
 async function saveFile() {
   await saveNow();
-  download(new Blob([serialize(doc, projectName)], { type: "application/json" }), `${fileSafe(projectName)}.remeslo`);
+  download(new Blob([serialize(doc, projectName, currentDrawing())], { type: "application/json" }), `${fileSafe(projectName)}.remeslo`);
 }
 
 async function showProjects() {

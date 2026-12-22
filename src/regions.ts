@@ -5,7 +5,7 @@
 // снова из точных отрезков и дуг — ядро строит тело без граней-«ступенек».
 import { arcGeom, dist2, rectCorners, type Profile, type RSeg, type V2 } from "./sketch";
 
-type Curve =
+export type Curve =
   | { k: "line"; a: V2; b: V2 }
   /** Дуга окружности: от угла a0 на угол sw (со знаком), радианы */
   | { k: "arc"; c: V2; r: number; a0: number; sw: number }
@@ -80,7 +80,8 @@ function cornerCurves(pts: V2[], radii?: number[]): Curve[] {
   return out;
 }
 
-function profileCurves(p: Profile): Curve[] {
+/** Контур фигуры точными кривыми, в порядке обхода (у оси кривых нет) */
+export function profileCurves(p: Profile): Curve[] {
   switch (p.kind) {
     case "rect":
       return cornerCurves(rectCorners(p), p.radii);

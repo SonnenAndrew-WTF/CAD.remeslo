@@ -3,6 +3,7 @@
 // поэтому снимок истории — это просто набор ссылок.
 import type { Primitive, Shape, Vec3, SketchPlane, Profile } from "./kernel";
 import type { RefDim } from "./sketch";
+import type { Drawing } from "./drawing";
 import type { Constraint } from "./constraints";
 
 export interface Body {
@@ -44,6 +45,7 @@ interface State {
   bodies: Body[];
   sketches: Sketch[];
   planes: RefPlane[];
+  drawings: Drawing[];
   /** Что привело к этому состоянию — подпись на шкале истории */
   label: string;
 }
@@ -66,6 +68,7 @@ function describe(prev: State, next: State, action?: string): string {
     diff(prev.bodies, next.bodies),
     diff(prev.sketches, next.sketches),
     diff(prev.planes, next.planes),
+    diff(prev.drawings, next.drawings),
   ];
   const names = (list: { name: string }[]) => list.map((x) => `«${x.name}»`).join(", ");
   const added = parts.flatMap((d) => d.added);
@@ -88,7 +91,7 @@ function merge<T extends { id: number }>(list: T[], updates: T[], removeIds: num
 }
 
 export class Doc {
-  private state: State = { bodies: [], sketches: [], planes: [], label: "Начало" };
+  private state: State = { bodies: [], sketches: [], planes: [], drawings: [], label: "Начало" };
   /** Название текущего действия (задаёт интерфейс перед изменением) — для подписи в истории */
   action: string | undefined;
   private past: State[] = [];
@@ -104,6 +107,9 @@ export class Doc {
   }
   get planes() {
     return this.state.planes;
+  }
+  get drawings() {
+    return this.state.drawings;
   }
 
   onChange(fn: () => void) {
@@ -124,11 +130,11 @@ export class Doc {
   }
 
   /** Заменить содержимое целиком (открытие проекта): история отмены начинается заново */
-  load(bodies: Body[], sketches: Sketch[], nextId: number, planes: RefPlane[] = []) {
-    this.state = { bodies, sketches, planes, label: "Начало" };
+  load(bodies: Body[], sketches: Sketch[], nextId: number, planes: RefPlane[] = [], drawings: Drawing[] = []) {
+    this.state = { bodies, sketches, planes, drawings, label: "Начало" };
     this.past = [];
     this.future = [];
-    const ids = [...bodies, ...sketches, ...planes].map((x) => x.id + 1);
+    const ids = [...bodies, ...sketches, ...planes, ...drawings].map((x) => x.id + 1);
     this.nextId = Math.max(nextId, ...ids, 1);
     this.emit();
   }
@@ -149,6 +155,10 @@ export class Doc {
 
   getSketch(id: number) {
     return this.state.sketches.find((s) => s.id === id);
+  }
+
+  getDrawing(id: number) {
+    return this.state.drawings.find((d) => d.id === id);
   }
 
   getPlane(id: number) {
@@ -172,11 +182,14 @@ export class Doc {
     removeSketches?: number[];
     planes?: RefPlane[];
     removePlanes?: number[];
+    drawings?: Drawing[];
+    removeDrawings?: number[];
   }) {
     this.commit({
       bodies: merge(this.state.bodies, opts.bodies ?? [], opts.removeBodies ?? []),
       sketches: merge(this.state.sketches, opts.sketches ?? [], opts.removeSketches ?? []),
       planes: merge(this.state.planes, opts.planes ?? [], opts.removePlanes ?? []),
+      drawings: merge(this.state.drawings, opts.drawings ?? [], opts.removeDrawings ?? []),
       label: "",
     });
   }

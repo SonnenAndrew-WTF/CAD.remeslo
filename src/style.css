@@ -624,10 +624,9 @@ button.primary.danger { background: var(--danger); }
 }
 #empty-state h2 { margin: 0 0 16px; font-size: 18px; }
 #empty-state p { margin: 14px 0 0; color: var(--muted); font-size: 13px; }
-.empty-actions { display: grid; grid-template-columns: repeat(4, 96px); gap: 12px; }
+.empty-actions { display: grid; grid-template-columns: repeat(3, 96px); justify-content: center; gap: 12px; }
 .empty-actions button { height: 84px; display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 12px; }
 .empty-actions .ico { font-size: 26px; margin-bottom: 6px; }
-@media (max-width: 820px) { .empty-actions { grid-template-columns: repeat(2, 96px); } }
 
 .onboard-card {
   width: min(420px, calc(100vw - 32px));
@@ -707,3 +706,33 @@ details.sect[open] > :not(summary) { animation: sect-in .22s ease; }
 #op-panel .row button { height: 40px; }
 #op-panel .segmented button { height: 32px; }
 @media (max-width: 900px) { #op-panel { right: 12px; top: 150px; } }
+
+/* ---------- чертёж ---------- */
+/* Инструменты модели не нужны — место отдаём листу */
+#app.drawing { grid-template-columns: 1fr 300px; grid-template-areas: "top top" "view panel"; }
+#app.drawing.left-hand { grid-template-columns: 300px 1fr; grid-template-areas: "top top" "panel view"; }
+#app.drawing.panel-collapsed { grid-template-columns: 1fr; grid-template-areas: "top" "view"; }
+#app.drawing #toolbar, #app.drawing .viewcube { display: none; }
+@media (max-width: 820px) {
+  #app.drawing, #app.drawing.left-hand { grid-template-columns: 1fr; grid-template-areas: "top" "view" "panel"; }
+}
+.swatches { display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px; margin: 10px 0; }
+.swatches button, .swatches .custom {
+  position: relative; aspect-ratio: 1; min-width: 0; padding: 0;
+  border-radius: 50%; background: var(--c); box-shadow: var(--raised-sm); cursor: pointer;
+}
+.swatches .custom { background: conic-gradient(#dc2626, #ea580c, #facc15, #15803d, #2563eb, #7c3aed, #dc2626); }
+.swatches .custom.on { background: var(--c); }
+.swatches .custom input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.swatches .on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
+.widths { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+.widths button { height: 44px; min-width: 0; padding: 0; font-size: 11px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+.widths i { display: block; width: 22px; height: var(--w); border-radius: 3px; background: currentColor; }
+.prof.sel { box-shadow: var(--pressed-sm), 0 0 0 2px var(--accent); }
+.prof-head .img-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prof-head button + button { margin-left: 6px; }
+.field input[type="range"] { padding: 0; box-shadow: none; background: none; accent-color: var(--accent); }
+.check { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 14px; cursor: pointer; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent); }
+/* Высота не меняется при выборе фигуры — кнопки не выскакивают из-под пера */
+.hint.two-lines { min-height: 2.9em; }

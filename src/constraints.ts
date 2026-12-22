@@ -34,7 +34,9 @@ export type ConstraintKind =
   /** Угол между отрезками, градусы */
   | "angle"
   /** Расстояние между параллельными отрезками */
-  | "distance";
+  | "distance"
+  /** Расстояние между двумя точками */
+  | "ptDistance";
 
 /** Связь между a и b; у связей одного элемента (горизонталь, закрепление, размер) b = a */
 export interface Constraint {
@@ -76,7 +78,11 @@ export const CONSTRAINTS: ConstraintDef[] = [
   { kind: "diameter", label: "Диаметр", glyph: "Ø", hint: "", first: ["circle"], second: [], dim: true },
   { kind: "angle", label: "Угол", glyph: "∠", hint: "Коснитесь двух непараллельных отрезков — угловой размер между ними", first: ["line"], second: ["line"], dim: true },
   { kind: "distance", label: "Расстояние", glyph: "↕", hint: "Коснитесь двух параллельных отрезков — размер расстояния между ними (почти параллельные станут параллельными)", first: ["line"], second: ["line"], dim: true },
+  { kind: "ptDistance", label: "Между точками", glyph: "↔", hint: "", first: ["pt"], second: ["pt"], dim: true },
 ];
+
+/** Связь-размер со значением (рисуется числом, а не значком) */
+export const isDim = (k: ConstraintKind) => !!CONSTRAINTS.find((c) => c.kind === k)?.dim;
 
 export const sameEnt = (a: EntRef, b: EntRef) => a.i === b.i && a.e === b.e && a.t === b.t;
 
@@ -147,7 +153,7 @@ export function angleGeom(l1: [V2, V2], l2: [V2, V2]): { X: V2; a1: number; a2: 
 
 /** Прямоугольник с наклонной стороной уже не прямоугольник — переводим в многоугольник */
 export function toPoly(p: Profile): Profile {
-  return p.kind === "rect" ? { kind: "poly", pts: handles(p).slice(0, 4), radii: p.radii } : p;
+  return p.kind === "rect" ? { kind: "poly", pts: handles(p).slice(0, 4), radii: p.radii, style: p.style } : p;
 }
 
 /** Ближайший к точке элемент нужного типа в пределах tol; withOrigin — и начало координат/оси */
@@ -350,6 +356,9 @@ function residuals(ps: Profile[], c: Constraint, out: number[]) {
     }
     case "length":
       if (c.v !== undefined) out.push(dist2(...lineOf(ps, c.a)) - c.v);
+      break;
+    case "ptDistance":
+      if (c.v !== undefined) out.push(dist2(ptOf(ps, c.a), ptOf(ps, c.b)) - c.v);
       break;
     case "diameter": {
       const ca = circOf(ps, c.a);
