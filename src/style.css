@@ -698,13 +698,14 @@ details.sect[open] > :not(summary) { animation: sect-in .22s ease; }
 @keyframes op-in { from { opacity: 0; transform: translateY(-14px); } to { opacity: 1; transform: none; } }
 #op-panel h3 { display: none; }
 #op-panel .hint { display: none; }
+#op-panel .note { margin: 0; max-width: 340px; font-size: 13px; line-height: 1.35; color: var(--muted); }
 #op-panel .segmented { margin: 0; min-width: 240px; }
 #op-panel .field { margin: 0; grid-template-columns: auto 96px; }
 #op-panel .row { margin: 0; }
 #op-panel .row button { min-width: 110px; }
 #op-panel .op { margin: 0; padding: 6px 10px; }
 #op-panel .row button { height: 40px; }
-#op-panel .segmented button { height: 32px; }
+#op-panel .segmented button { height: 32px; white-space: nowrap; padding: 0 10px; }
 @media (max-width: 900px) { #op-panel { right: 12px; top: 150px; } }
 
 /* ---------- чертёж ---------- */

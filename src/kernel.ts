@@ -22,13 +22,22 @@ import {
   deserializeShape,
   importSTEP,
   importSTL,
+  assembleWire,
+  genericSweep,
+  makeLine,
+  makeThreePointArc,
+  measureVolume,
+  CompoundSketch,
+  Sketch,
+  Sketches,
   type Edge,
   type Face,
   type Drawing,
   type Shape3D,
   type AnyShape,
+  type Wire,
 } from "replicad";
-import { corners, planeFrom, scale, toWorld, type Profile, type RSeg, type SketchPlane, type V2, type Vec3 } from "./sketch";
+import { centroid, corners, outline, planeFrom, scale, toWorld, type Profile, type RSeg, type SketchPlane, type V2, type Vec3 } from "./sketch";
 
 export type Shape = Shape3D;
 export type { Vec3, Profile, SketchPlane };
@@ -372,6 +381,187 @@ export function revolveProfile(plane: SketchPlane, p: Profile, a: V2, b: V2, ang
   const e = toWorld(plane, b);
   const dir: Vec3 = [e[0] - o[0], e[1] - o[1], e[2] - o[2]];
   return profileDrawing(p).sketchOnPlane(pl).revolve(dir, { origin: o, angle }) as Shape;
+}
+
+// ---------- протягивание по траектории ----------
+
+/** Кусок траектории: ребро тела или линия эскиза */
+export type PathPart = { k: "edge"; shape: Shape; edgeId: number } | { k: "sketch"; plane: SketchPlane; p: Profile };
+
+export interface SweepOpts {
+  /** Скруглять наружные углы на изломах траектории (иначе — острые, «на ус») */
+  round?: boolean;
+  /** Сдвинуть траекторию так, чтобы она проходила через центр профиля */
+  shift?: boolean;
+}
+
+export interface SweepResult {
+  shape: Shape;
+  length: number;
+  /** На траектории есть изломы */
+  corners: boolean;
+  /** Поворот круче, чем позволяет профиль: тело может пересечь само себя */
+  tight: boolean;
+}
+
+/** Траектория не проходит через плоскость профиля — её можно сдвинуть (SweepOpts.shift) */
+export class PathOffPlane extends Error {}
+
+/** Концы, расходящиеся меньше этого, считаем соединёнными, мм */
+const JOIN_TOL = 0.02;
+
+const vsub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const vdot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const vcross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vlen = (a: Vec3) => Math.hypot(...a);
+const vunit = (a: Vec3): Vec3 => scale(a, 1 / (vlen(a) || 1));
+const tuple = (v: Vector): Vec3 => [v.x, v.y, v.z];
+
+/** Точные рёбра траектории по порядку, каждое — с направлением обхода */
+function pathEdges(parts: PathPart[]): { e: Edge; flip: boolean }[] {
+  const known: Vec3[] = [];
+  // Концы разных линий эскиза сходятся с точностью решателя, а ядру нужны совпадающие точки
+  const snap = (q: Vec3): Vec3 => {
+    const hit = known.find((k) => vlen(vsub(k, q)) < JOIN_TOL);
+    if (!hit) known.push(q);
+    return hit ?? q;
+  };
+  const edges: Edge[] = [];
+  for (const part of parts) {
+    if (part.k !== "edge") continue;
+    const e = part.shape.edges.find((x) => x.hashCode === part.edgeId);
+    if (!e) throw new Error("Ребро траектории не найдено");
+    snap(tuple(e.startPoint));
+    snap(tuple(e.endPoint));
+    edges.push(e);
+  }
+  for (const part of parts) {
+    if (part.k !== "sketch") continue;
+    const { plane, p } = part;
+    const at = (q: V2) => toWorld(plane, q);
+    if (p.kind === "path" || p.kind === "axis") {
+      const pts = (p.kind === "path" ? p.pts : [p.a, p.b]).map(at).map(snap);
+      for (let i = 0; i + 1 < pts.length; i++) if (vlen(vsub(pts[i], pts[i + 1])) > 1e-6) edges.push(makeLine(pts[i], pts[i + 1]));
+    } else if (p.kind === "arc") edges.push(makeThreePointArc(snap(at(p.a)), at(p.m), snap(at(p.b))));
+    else {
+      const sk = profileDrawing(p).sketchOnPlane(new Plane(plane.origin, plane.xDir, plane.normal));
+      if (!(sk instanceof Sketch)) throw new Error("Такой контур не подходит как траектория");
+      edges.push(...sk.wire.edges);
+    }
+  }
+  if (!edges.length) throw new Error("Траектория не выбрана");
+
+  const left = edges.map((e) => ({ e, a: tuple(e.startPoint), b: tuple(e.endPoint) }));
+  const near = (p: Vec3, q: Vec3) => vlen(vsub(p, q)) < JOIN_TOL;
+  const first = left.shift()!;
+  const chain = [{ e: first.e, flip: false }];
+  let head = first.a;
+  let tail = first.b;
+  while (left.length) {
+    let i = left.findIndex((x) => near(x.a, tail) || near(x.b, tail));
+    if (i >= 0) {
+      const x = left.splice(i, 1)[0];
+      const flip = !near(x.a, tail);
+      chain.push({ e: x.e, flip });
+      tail = flip ? x.a : x.b;
+      continue;
+    }
+    i = left.findIndex((x) => near(x.a, head) || near(x.b, head));
+    if (i < 0) throw new Error("В траектории разрыв — выбирайте линии, соединённые концами");
+    const x = left.splice(i, 1)[0];
+    const flip = !near(x.b, head);
+    chain.unshift({ e: x.e, flip });
+    head = flip ? x.b : x.a;
+  }
+  return chain;
+}
+
+/**
+ * Протянуть профиль по траектории. Профиль может стоять в любом её месте: тело строится
+ * по всей длине, а положение профиля относительно линии сохраняется.
+ */
+export function sweepProfile(plane: SketchPlane, p: Profile, parts: PathPart[], opts: SweepOpts = {}): SweepResult {
+  const chain = pathEdges(parts);
+  const samples: { at: Vec3; tan: Vec3; k: Vec3 }[] = [];
+  let corners = false;
+  for (const { e, flip } of chain) {
+    const n = e.geomType === "LINE" ? 1 : 32;
+    const pts = Array.from({ length: n + 1 }, (_, i) => {
+      const t = flip ? 1 - i / n : i / n;
+      return { at: tuple(e.pointAt(t)), tan: scale(vunit(tuple(e.tangentAt(t))), flip ? -1 : 1), k: [0, 0, 0] as Vec3 };
+    });
+    pts.forEach((s, i) => {
+      const q = pts[i + 1] ?? pts[i - 1];
+      if (n > 1) s.k = scale(vsub(q.tan, s.tan), (pts[i + 1] ? 1 : -1) / (vlen(vsub(q.at, s.at)) || 1));
+    });
+    const last = samples.at(-1);
+    if (last && vdot(last.tan, pts[0].tan) < 0.9998) corners = true;
+    samples.push(...pts);
+  }
+  const closed = vlen(vsub(samples[0].at, samples.at(-1)!.at)) < JOIN_TOL;
+  if (closed && vdot(samples[0].tan, samples.at(-1)!.tan) < 0.9998) corners = true;
+
+  // Где траектория проходит через плоскость профиля
+  const c = toWorld(plane, centroid(p));
+  const n = plane.normal;
+  let spine = assembleWire(chain.map((x) => x.e));
+  if (opts.shift) {
+    const ends = closed ? samples : [samples[0], samples.at(-1)!];
+    const from = ends.reduce((a, b) => (vlen(vsub(b.at, c)) < vlen(vsub(a.at, c)) ? b : a)).at;
+    const d = vsub(c, from);
+    if (vlen(d) > 1e-9) spine = spine.translate(d);
+    for (const s of samples) s.at = [s.at[0] + d[0], s.at[1] + d[1], s.at[2] + d[2]];
+  }
+  let touch: { at: Vec3; tan: Vec3 } | null = null;
+  const offer = (at: Vec3, tan: Vec3) => {
+    if (!touch || vlen(vsub(at, c)) < vlen(vsub(touch.at, c))) touch = { at, tan };
+  };
+  samples.forEach((s, i) => {
+    const d = vdot(vsub(s.at, plane.origin), n);
+    if (Math.abs(d) < JOIN_TOL) return offer(s.at, s.tan);
+    const q = samples[i + 1];
+    if (!q) return;
+    const e = vdot(vsub(q.at, plane.origin), n);
+    if (d * e >= 0) return;
+    const t = d / (d - e);
+    offer([s.at[0] + (q.at[0] - s.at[0]) * t, s.at[1] + (q.at[1] - s.at[1]) * t, s.at[2] + (q.at[2] - s.at[2]) * t], s.tan);
+  });
+  if (!touch) throw new PathOffPlane("Траектория не доходит до плоскости профиля");
+  const { at, tan } = touch as { at: Vec3; tan: Vec3 };
+  if (Math.abs(vdot(tan, n)) < 0.05) throw new Error("Траектория идёт вдоль плоскости профиля — она должна выходить из неё");
+
+  // Радиус поворота меньше, чем профиль выступает внутрь поворота, — тело пересечёт себя
+  const rim = outline(p).map((q) => vsub(toWorld(plane, q), at));
+  const reach = Math.max(...rim.map(vlen));
+  const tight = samples.some((s) => {
+    const k = vlen(s.k);
+    if (k * reach <= 1) return false;
+    const bin = vunit(vcross(s.tan, s.k));
+    if (Math.abs(vdot(bin, tan)) > 0.05) return true; // пространственная кривая — оценка с запасом
+    const side = vcross(bin, tan);
+    return Math.max(...rim.map((q) => vdot(q, side))) * k > 1.001;
+  });
+
+  // Отверстия протягиваются отдельно и вычитаются: ядро принимает по одному контуру
+  const outlineSketch = profileDrawing(p).sketchOnPlane(new Plane(plane.origin, plane.xDir, plane.normal));
+  const sweep = (w: Wire) => solidSweep(w, spine, !!opts.round && corners);
+  const one = (s: Sketch | CompoundSketch) =>
+    s instanceof CompoundSketch ? s.innerSketches.reduce((acc: Shape, h) => acc.cut(sweep(h.wire)), sweep(s.outerSketch.wire)) : sweep(s.wire);
+  const list = outlineSketch instanceof Sketches ? outlineSketch.sketches : [outlineSketch as Sketch | CompoundSketch];
+  const shape = list.map(one).reduce((a, b) => a.fuse(b));
+  return { shape, length: chain.reduce((l, x) => l + x.e.length, 0), corners, tight };
+}
+
+function solidSweep(wire: Wire, spine: Wire, round: boolean): Shape {
+  const shape = genericSweep(wire, spine, { transitionMode: round ? "round" : "right" });
+  const oc = getOC();
+  const check = new oc.BRepCheck_Analyzer(shape.wrapped, true, false, false);
+  const ok = check.IsValid();
+  check.delete();
+  const v = measureVolume(shape);
+  if (!ok || !(Math.abs(v) > 1e-9)) throw new Error("Ядро не смогло построить тело — попробуйте профиль меньше или поворот плавнее");
+  // Вывернутое наизнанку тело ломало бы булевы операции
+  return v < 0 ? (cast(shape.wrapped.Reversed()) as Shape) : shape;
 }
 
 /** Ось вращения/массива по ребру: прямое — вдоль ребра, круговое — через центр по нормали */

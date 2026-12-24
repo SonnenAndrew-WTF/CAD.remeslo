@@ -41,7 +41,7 @@ import {
   type Drawing,
   type RefImage,
 } from "./drawing";
-import { Viewport, type Dim, type Pick, type PickMode, type ProfileRef, type SubSelection } from "./viewport";
+import { Viewport, type CurveSrc, type Dim, type Pick, type PickMode, type ProfileRef, type SubSelection } from "./viewport";
 import * as K from "./kernel";
 import type { Primitive } from "./kernel";
 import * as S from "./storage";
@@ -222,6 +222,7 @@ view.onTap = (pick: Pick) => {
   if (mode === "pickPlane") return pickPlane(pick);
   if (mode === "pickAxis") return pickArrayAxis(pick);
   if (mode === "plane") return planeToolTap(pick);
+  if (sweepCtx()) return sweepTap(pick);
   if (!pick) return select(null);
   if (pick.kind === "profile") {
     if (pick.region === undefined) return selectProfile({ sketchId: pick.sketchId, index: pick.index });
@@ -3045,8 +3046,8 @@ function drawingKey(d: Draft, dr: DrawingDraft, k: string): boolean {
 
 // ---------- вытягивание ----------
 interface ExtrudeOpts {
-  /** Вытягивание или тело вращения вокруг оси эскиза */
-  op?: "extrude" | "revolve";
+  /** Вытягивание, тело вращения вокруг оси эскиза или протягивание по траектории */
+  op?: "extrude" | "revolve" | "sweep";
   angle?: number;
   /** Номер оси (профиля kind:"axis") в эскизе */
   axisIndex?: number;
@@ -3122,13 +3123,100 @@ function resolveOp(sk: Sketch): { kind: "new" | "add" | "cut"; target?: Body } {
   if (ex.mode === "auto") {
     const host = sk.hostBodyId !== undefined ? doc.get(sk.hostBodyId) : undefined;
     if (!host || host.locked || host.hidden) return { kind: "new" };
-    return { kind: ex.distance >= 0 ? "add" : "cut", target: host };
+    return { kind: ex.op === "sweep" || ex.distance >= 0 ? "add" : "cut", target: host };
   }
   if (ex.mode === "new") return { kind: "new" };
   const editable = doc.bodies.filter((b) => !b.locked && !b.hidden);
   const chosen = doc.get(ex.targetId ?? sk.hostBodyId ?? -1);
   const target = chosen && !chosen.locked && !chosen.hidden ? chosen : editable[0];
   return target ? { kind: ex.mode, target } : { kind: "new" };
+}
+
+// ---------- по траектории ----------
+/** Куски траектории. Эскиз и тело запоминаются версией: после их правки номера линий и рёбер уже другие */
+type PathItem = { src: CurveSrc; owner: Sketch | Body };
+const sweepOpts = { path: [] as PathItem[], round: false, shift: false };
+let sweepMemo: { sk: Sketch; prof: Profile; key: string; path: PathItem[]; res?: K.SweepResult; err?: Error } | null = null;
+
+const samePath = (a: CurveSrc, b: CurveSrc) =>
+  a.k === "edge" ? b.k === "edge" && a.id === b.id && a.edgeId === b.edgeId : b.k === "sketch" && a.sketchId === b.sketchId && a.index === b.index;
+
+/** Касания сейчас выбирают траекторию, а не тела и профили */
+function sweepCtx() {
+  if (ex.op !== "sweep") return null;
+  const ctx = extrudeCtx();
+  return ctx && isClosed(ctx.prof) ? ctx : null;
+}
+
+/** Линия эскиза вместе с продолжающими её линиями и дугами — пока продолжение однозначно */
+function pathChain(sk: Sketch, index: number): number[] {
+  const ends = (i: number): V2[] => {
+    const p = sk.profiles[i];
+    return p.kind === "path" ? [p.pts[0], p.pts[p.pts.length - 1]] : p.kind === "arc" ? [p.a, p.b] : [];
+  };
+  const chain = [index];
+  const queue = ends(index);
+  while (queue.length) {
+    const q = queue.pop()!;
+    const next = sk.profiles.flatMap((_, i) => (!chain.includes(i) && ends(i).some((e) => dist2(e, q) < 0.02) ? [i] : []));
+    if (next.length !== 1) continue; // развилка — пусть выберет пользователь
+    chain.push(next[0]);
+    queue.push(...ends(next[0]).filter((e) => dist2(e, q) >= 0.02));
+  }
+  return chain;
+}
+
+function sweepTap(pick: Pick) {
+  if (pick?.kind !== "curve") return toast("Коснитесь линии эскиза или ребра тела");
+  const { src } = pick;
+  haptic("tick");
+  sweepOpts.shift = false;
+  if (src.k === "edge") {
+    const had = sweepOpts.path.some((x) => samePath(x.src, src));
+    sweepOpts.path = had ? sweepOpts.path.filter((x) => !samePath(x.src, src)) : [...sweepOpts.path, { src, owner: doc.get(src.id)! }];
+    return refresh();
+  }
+  const sk = doc.getSketch(src.sketchId)!;
+  const items = pathChain(sk, src.index).map((index): PathItem => ({ src: { ...src, index }, owner: sk }));
+  const had = sweepOpts.path.some((x) => samePath(x.src, src));
+  const rest = sweepOpts.path.filter((x) => !items.some((y) => samePath(x.src, y.src)));
+  sweepOpts.path = had ? rest : [...rest, ...items];
+  refresh();
+}
+
+/** Перестать протягивать: касания снова выбирают тела и профили */
+function leaveSweep() {
+  ex.op = "extrude";
+  sweepOpts.path = [];
+  sweepOpts.shift = false;
+}
+
+/** Результат протягивания; считается один раз на каждый набор исходных данных */
+function sweepResult(sk: Sketch, prof: Profile): K.SweepResult {
+  const { path, round, shift } = sweepOpts;
+  const key = `${round}:${shift}`;
+  if (!sweepMemo || sweepMemo.sk !== sk || sweepMemo.prof !== prof || sweepMemo.key !== key || sweepMemo.path !== path) {
+    sweepMemo = { sk, prof, key, path };
+    try {
+      const parts = path.map(({ src, owner }): K.PathPart =>
+        src.k === "edge" ? { k: "edge", shape: (owner as Body).shape, edgeId: src.edgeId } : { k: "sketch", plane: (owner as Sketch).plane, p: (owner as Sketch).profiles[src.index] },
+      );
+      sweepMemo.res = K.sweepProfile(sk.plane, prof, parts, { round, shift });
+    } catch (err) {
+      sweepMemo.err = err instanceof Error && /[а-я]/i.test(err.message) ? err : new Error("Ядро не смогло построить тело — попробуйте профиль меньше или поворот плавнее");
+    }
+  }
+  if (sweepMemo.err) throw sweepMemo.err;
+  return sweepMemo.res!;
+}
+
+function syncSweep() {
+  const ctx = sweepCtx();
+  if (ctx) {
+    const alive = sweepOpts.path.filter(({ src, owner }) => (src.k === "edge" ? doc.get(src.id) === owner && !(owner as Body).hidden : doc.getSketch(src.sketchId) === owner));
+    if (alive.length !== sweepOpts.path.length) sweepOpts.path = alive;
+  } else if (sweepOpts.path.length) sweepOpts.path = [];
+  view.curveSkipSketch = ctx ? ctx.sk.id : null;
 }
 
 const OP_TEXT = { new: "Новое тело", add: "Добавить к", cut: "Вырезать из" };
@@ -3141,7 +3229,7 @@ function schedulePreview() {
   if (previewQueued) return;
   previewQueued = true;
   // Скругление и вращение в ядре дороже вытягивания — пересчитываем реже
-  const heavy = !!edgeCtx() || !!faceCtx() || ex.op === "revolve";
+  const heavy = !!edgeCtx() || !!faceCtx() || ex.op === "revolve" || ex.op === "sweep";
   const wait = heavy ? Math.max(0, HEAVY_PREVIEW_MS - (performance.now() - lastPreview)) : 0;
   setTimeout(
     () =>
@@ -3168,6 +3256,24 @@ function updatePreview() {
     opBox.textContent = `→ ${OP_TEXT[op.kind]}${op.target ? " «" + op.target.name + "»" : ""}`;
   }
   if (!isClosed(ctx.prof)) return view.setPreview(null);
+  if (ex.op === "sweep") {
+    if (!sweepOpts.path.length) {
+      if (opBox) opBox.style.display = "none";
+      return view.setPreview(null);
+    }
+    try {
+      const r = sweepResult(ctx.sk, ctx.prof);
+      view.setPreview(r.shape, op.kind === "cut" ? 0xff5d5d : 0x5dd39e);
+      if (r.tight && opBox) opBox.textContent += " · ⚠ крутой поворот: тело может пересечь само себя";
+    } catch (err) {
+      view.setPreview(null);
+      if (opBox) {
+        opBox.className = "op cut";
+        opBox.textContent = `⚠ ${(err as Error).message}`;
+      }
+    }
+    return;
+  }
   if (ex.op === "revolve") {
     try {
       view.setPreview(revolveShape(ctx.sk, ctx.prof), op.kind === "cut" ? 0xff5d5d : 0x5dd39e);
@@ -3274,7 +3380,7 @@ function syncExtrude() {
     return;
   }
   // Для вращения и незамкнутых элементов стрелка не нужна
-  if (ex.op === "revolve" || !isClosed(ctx.prof)) {
+  if (ex.op === "revolve" || ex.op === "sweep" || !isClosed(ctx.prof)) {
     view.hideExtrudeHandle();
     schedulePreview();
     return;
@@ -3303,7 +3409,16 @@ function applyExtrude() {
   if (!ctx) return;
   if (!isClosed(ctx.prof)) return toast("Это не замкнутый контур — его нельзя вытянуть или повернуть", true);
   const revolve = ex.op === "revolve";
-  if (!revolve && Math.abs(ex.distance) < 1e-6) return toast("Расстояние не может быть нулевым");
+  const sweep = ex.op === "sweep";
+  if (sweep) {
+    if (!sweepOpts.path.length) return toast("Коснитесь линии эскиза или ребра тела — по ней пройдёт профиль");
+    try {
+      sweepResult(ctx.sk, ctx.prof);
+    } catch (err) {
+      return warn((err as Error).message);
+    }
+  }
+  if (!revolve && !sweep && Math.abs(ex.distance) < 1e-6) return toast("Расстояние не может быть нулевым");
   if (revolve) {
     const ax = sketchAxes(ctx.sk);
     if (!ax.length) return toast("Добавьте в эскиз ось (инструмент «Ось»)", true);
@@ -3311,18 +3426,20 @@ function applyExtrude() {
     if (axisCrossesProfile(ctx.prof, a.p.a, a.p.b)) return warn("Ось пересекает профиль — OpenCascade не строит самопересекающиеся тела вращения. Отодвиньте ось.");
   }
   const op = resolveOp(ctx.sk);
-  run(revolve ? "Вращение" : "Вытягивание", () => {
-    const tool = revolve ? revolveShape(ctx.sk, ctx.prof) : K.extrudeProfile(ctx.sk.plane, ctx.prof, ex.distance, ex.symmetric);
+  const title = sweep ? "По траектории" : revolve ? "Вращение" : "Вытягивание";
+  run(title, () => {
+    const tool = sweep ? sweepResult(ctx.sk, ctx.prof).shape : revolve ? revolveShape(ctx.sk, ctx.prof) : K.extrudeProfile(ctx.sk.plane, ctx.prof, ex.distance, ex.symmetric);
     let result: Body;
     if (op.kind === "new" || !op.target) {
       result = doc.newBody({ shape: tool, offset: [0, 0, 0] });
-      result.name = `${revolve ? "Вращение" : "Вытягивание"} ${result.id}`;
+      result.name = `${title} ${result.id}`;
     } else {
       const shape = op.kind === "add" ? K.union(op.target.shape, tool) : K.subtract(op.target.shape, tool);
       result = { ...op.target, shape, prim: undefined };
     }
     selProfile = null;
     selection = [result.id];
+    if (sweep) leaveSweep();
     doc.replace([result]);
   });
 }
@@ -3902,6 +4019,7 @@ window.addEventListener("keydown", (e) => {
   if (mod && k === "z") e.shiftKey ? doc.redo() : doc.undo();
   else if (mod && k === "y") doc.redo();
   else if (k === "delete" || k === "backspace") remove();
+  else if (k === "escape" && sweepCtx()) (leaveSweep(), refresh());
   else if (k === "escape") select(null);
   else if (k === "enter" && selProfile) applyExtrude();
   else if (k === "enter" && faceCtx()) applyPushPull();
@@ -4268,15 +4386,16 @@ function renderExtrudePanel(root: HTMLElement, sk: Sketch, prof: Profile) {
   }
   root.append(
     segmented(
-      [["extrude", "Вытягивание"], ["revolve", "Вращение"]],
+      [["extrude", "Вытягивание"], ["revolve", "Вращение"], ["sweep", "По траектории"]],
       ex.op ?? "extrude",
       (v) => {
-        ex.op = v as "extrude" | "revolve";
+        ex.op = v as ExtrudeOpts["op"];
         refresh();
       },
     ),
   );
   if (ex.op === "revolve") return renderRevolvePanel(root, sk, prof);
+  if (ex.op === "sweep") return renderSweepPanel(root, sk, prof);
   root.append(
     el("h3", { textContent: `Вытягивание — ${PROFILE_NAMES[prof.kind].toLowerCase()}` }),
     el("p", { className: "hint", textContent: "Тяните стрелку или введите расстояние. Отрицательное — в другую сторону." }),
@@ -4301,6 +4420,15 @@ function renderExtrudePanel(root: HTMLElement, sk: Sketch, prof: Profile) {
   root.append(field);
   if (ex.symmetric) root.append(el("p", { className: "hint", textContent: `Всего ${fmt(Math.abs(ex.distance) * 2)} мм — поровну от плоскости эскиза.` }));
 
+  renderTargetFields(root, sk);
+
+  opBox = el("div", { className: "op" });
+  root.append(opBox);
+  root.append(buttonRow(["Вытянуть", applyExtrude, "primary"]));
+}
+
+/** Что сделать с результатом: новое тело, добавить к телу или вырезать из него */
+function renderTargetFields(root: HTMLElement, sk: Sketch) {
   const modeSel = el("select");
   for (const [v, t] of [["auto", "Авто"], ["new", "Новое тело"], ["add", "Добавить к телу"], ["cut", "Вырезать из тела"]] as const)
     modeSel.append(el("option", { value: v, textContent: t, selected: ex.mode === v }));
@@ -4321,10 +4449,41 @@ function renderExtrudePanel(root: HTMLElement, sk: Sketch, prof: Profile) {
     });
     root.append(el("div", { className: "field" }, el("label", { textContent: "Тело" }), tSel));
   }
+}
 
+function renderSweepPanel(root: HTMLElement, sk: Sketch, prof: Profile) {
+  root.append(el("h3", { textContent: `По траектории — ${PROFILE_NAMES[prof.kind].toLowerCase()}` }));
+  const cancel: [string, () => void] = ["Отмена", () => (leaveSweep(), refresh())];
+  if (!sweepOpts.path.length) {
+    root.append(
+      el("p", { className: "note", textContent: "Коснитесь линии другого эскиза (зелёные) или ребра тела — по ней пройдёт профиль. Линия должна выходить из плоскости профиля." }),
+      buttonRow(cancel),
+    );
+    return;
+  }
+  let res: K.SweepResult | null = null;
+  let err: unknown = null;
+  try {
+    res = sweepResult(sk, prof);
+  } catch (e) {
+    err = e;
+  }
+  root.append(
+    el("p", { className: "note", textContent: `${res ? `Длина пути ${fmt(res.length)} мм. ` : ""}Касание соседней линии продолжит путь, повторное — уберёт её.` }),
+  );
+  if (res?.corners || (sweepOpts.round && !res)) {
+    root.append(
+      segmented([["right", "Острые углы"], ["round", "Скруглённые"]], sweepOpts.round ? "round" : "right", (v) => {
+        sweepOpts.round = v === "round";
+        refresh();
+      }),
+    );
+  }
+  renderTargetFields(root, sk);
   opBox = el("div", { className: "op" });
   root.append(opBox);
-  root.append(buttonRow(["Вытянуть", applyExtrude, "primary"]));
+  if (err instanceof K.PathOffPlane) root.append(buttonRow(["Сдвинуть путь к профилю", () => ((sweepOpts.shift = true), refresh())]));
+  root.append(res ? buttonRow(["Создать", applyExtrude, "primary"], cancel) : buttonRow(cancel));
 }
 
 function renderRevolvePanel(root: HTMLElement, sk: Sketch, prof: Profile) {
@@ -4731,9 +4890,10 @@ function refresh() {
   if (sub && doc.get(sub.bodyId) !== sub.body) sub = null;
   $("#app").classList.toggle("sketching", mode !== "normal");
   $("#app").classList.toggle("drawing", !!draft?.drawing);
-  const toolPick = mode === "plane" ? planeToolPickMode() : mode === "pickAxis" ? "edge" : null;
+  syncSweep();
+  const toolPick = mode === "plane" ? planeToolPickMode() : mode === "pickAxis" ? "edge" : sweepCtx() ? "curve" : null;
   view.pickMode = toolPick ?? (mode === "pickPlane" ? "face" : pickMode);
-  view.lockedPickable = mode === "pickPlane" || mode === "plane" || mode === "pickAxis";
+  view.lockedPickable = mode === "pickPlane" || mode === "plane" || mode === "pickAxis" || toolPick === "curve";
   view.hoverBody = mode === "normal" && pickMode === "body";
   // Подсветка под курсором: плоские грани при выборе плоскости, иначе — по режиму выбора
   const hoverPick = toolPick ?? (mode === "pickPlane" ? "face" : mode === "normal" ? pickMode : "body");
@@ -4745,6 +4905,9 @@ function refresh() {
   const gizmoSel = mode === "normal" ? selection.filter((id) => !doc.get(id)?.locked) : [];
   view.sync(visible, gizmoSel, doc.sketches, selProfile, draft?.sketchId, doc.planes.filter((p) => !p.hidden), selPlane);
   view.setHighlight(mode === "normal" ? sub : null);
+  const curves = sweepCtx() ? view.curves() : [];
+  const inPath = curves.filter((x) => sweepOpts.path.some((y) => samePath(x.src, y.src)));
+  view.setPath(inPath.map((x) => x.pts), curves.filter((x) => x.src.k === "sketch" && !inPath.includes(x)).map((x) => x.pts));
   for (const m of ["auto", "body", "face", "edge"] as const) $(`[data-cmd="pick-${m}"]`)?.classList.toggle("on", pickMode === m);
   renderTree();
   renderProps();
@@ -4902,6 +5065,7 @@ function updateToolbarState() {
 
 // ---------- долгое нажатие: эскиз на грани ----------
 view.onLongPress = (pick) => {
+  if (sweepCtx()) return; // касания выбирают траекторию
   if (mode !== "normal" || !pick) return;
   if (pick.kind === "face") {
     const b = doc.get(pick.id);
@@ -4994,6 +5158,7 @@ function ctxItems(): CtxItem[] {
     return [
       ["⇧", "Вытянуть", () => ((ex.op = "extrude"), refresh()), (ex.op ?? "extrude") === "extrude"],
       ["⟳", "Вращать", () => ((ex.op = "revolve"), refresh()), ex.op === "revolve"],
+      ["〰", "По пути", () => ((ex.op = "sweep"), refresh()), ex.op === "sweep"],
       ["✓", "Применить", () => applyExtrude()],
       ["✎", "Эскиз", () => startSketch(sk.plane, sk.hostBodyId, sk)],
     ];

@@ -36,6 +36,9 @@ const HEAVY_TRIANGLES = 400_000;
 export type PickMode = "auto" | "body" | "face" | "edge" | "vertex" | "curve";
 export type Projection = "persp" | "ortho";
 
+/** Откуда взята кривая: ребро тела или линия эскиза */
+export type CurveSrc = { k: "edge"; id: number; edgeId: number } | { k: "sketch"; sketchId: number; index: number };
+
 export type Pick =
   | { kind: "body"; id: number; faceId: number }
   | { kind: "face"; id: number; faceId: number }
@@ -44,7 +47,7 @@ export type Pick =
   | { kind: "profile"; sketchId: number; index: number; region?: number }
   | { kind: "plane"; id: number }
   /** Точка на кривой (ребро тела или линия эскиза): ломаная кривой в мире и доля длины s (0…1) */
-  | { kind: "curve"; pts: Vec3[]; s: number; at: Vec3 }
+  | { kind: "curve"; pts: Vec3[]; s: number; at: Vec3; src: CurveSrc }
   /** Вершина тела (id — тело) или точка эскиза (sketchId, id = -1) */
   | { kind: "vertex"; id: number; at: Vec3; sketchId?: number }
   | null;
@@ -221,6 +224,8 @@ export class Viewport {
   hoverFilter: ((bodyId: number, faceId: number) => boolean) | null = null;
   /** Привязка к сетке: в эскизе и при перемещении манипулятором */
   gridSnap = true;
+  /** Линии этого эскиза не предлагаются как кривая (на нём стоит сам профиль) */
+  curveSkipSketch: number | null = null;
   /** Обводка фото: числа круглые, но шаг мельче сетки — контур не «перескакивает» */
   fineSnap = false;
   /** Заблокированные тела обычно не выбираются; для выбора плоскости эскиза — можно */
@@ -244,6 +249,7 @@ export class Viewport {
   private previewRoot = new THREE.Group();
   private planeRoot = new THREE.Group();
   private planePreview = new THREE.Group();
+  private pathRoot = new THREE.Group();
   private boxEl: HTMLDivElement;
   /** Кэш построенных объектов: данные неизменяемы, поэтому ключ — сам объект */
   private cache = new WeakMap<Body, THREE.Group>();
@@ -328,7 +334,7 @@ export class Viewport {
     this.grid = makeGrid(400, 40, this.palette.grid);
     this.axesObj = this.axes(60);
     this.scene.add(this.grid, this.axesObj, this.imageRoot);
-    this.scene.add(this.bodiesRoot, this.sketchRoot, this.draftRoot, this.previewRoot, this.handle, this.planeRoot, this.planePreview);
+    this.scene.add(this.bodiesRoot, this.sketchRoot, this.draftRoot, this.previewRoot, this.handle, this.planeRoot, this.planePreview, this.pathRoot);
 
     // Один палец — вращение, два — масштаб и сдвиг; мышь: ЛКМ вращение, ПКМ сдвиг
     this.orbit = new OrbitControls(this.camera, this.renderer.domElement);
@@ -901,8 +907,8 @@ export class Viewport {
           const d = Math.hypot(sa.x + t * dx - px, sa.y + t * dy - py);
           if (d >= bestD) continue;
           // Расстояние от начала луча — так проверка работает и в ортогональной проекции
-          const w = a.clone().lerp(b, t);
-          if (w.distanceTo(origin) > surfaceDist * 1.01 + 0.5) continue; // скрыто телом
+          const w = a.clone().lerp(b, this.depthCorrect(t, a, b));
+          if (w.distanceTo(origin) > surfaceDist + this.depthTol(surfaceDist)) continue; // скрыто телом
           best = { kind: "edge", id, edgeId: eg.edgeId };
           bestD = d;
         }
@@ -911,27 +917,51 @@ export class Viewport {
     return best;
   }
 
+  /**
+   * Насколько глубже поверхности может лежать «видимое» ребро. В орто-проекции луч начинается
+   * за 100 м от модели, и процент от его длины пропускал бы рёбра с обратной стороны тела —
+   * берём расстояние, с которого тот же вид был бы в перспективе.
+   */
+  private depthTol(dist: number): number {
+    if (dist === Infinity) return 0;
+    const tan = Math.tan(THREE.MathUtils.degToRad(this.persp.fov / 2));
+    const d = this.camera === this.ortho ? this.renderer.domElement.clientHeight / this.pxPerUnit() / (2 * tan) : dist;
+    return d * 0.01 + 0.5;
+  }
+
+  /**
+   * Доля отрезка ab на экране → доля его настоящей длины. В перспективе ближняя половина отрезка
+   * занимает больше экрана; без поправки точка уезжала вглубь, и видимое вблизи ребро не выбиралось.
+   */
+  private depthCorrect(t: number, a: THREE.Vector3, b: THREE.Vector3): number {
+    if (this.camera === this.ortho) return t;
+    const depth = (p: THREE.Vector3) => -p.clone().applyMatrix4(this.camera.matrixWorldInverse).z;
+    const [da, db] = [depth(a), depth(b)];
+    return (t * da) / ((1 - t) * db + t * da);
+  }
+
   /** Кривые, по которым можно выбрать точку: рёбра тел и линии видимых эскизов (ломаные в мире) */
-  private curves(): Vec3[][] {
-    const out: Vec3[][] = [];
+  curves(): { pts: Vec3[]; src: CurveSrc }[] {
+    const out: { pts: Vec3[]; src: CurveSrc }[] = [];
     const a = new THREE.Vector3();
-    for (const g of this.groups.values()) {
+    for (const [id, g] of this.groups) {
       const pos = (g.children[1] as THREE.LineSegments).geometry.getAttribute("position");
-      for (const eg of g.userData.edgeGroups as { start: number; count: number }[]) {
+      for (const eg of g.userData.edgeGroups as { start: number; count: number; edgeId: number }[]) {
         const pts: Vec3[] = [];
         for (let i = eg.start; i + 1 < eg.start + eg.count; i += 2) {
           if (!pts.length) pts.push(a.fromBufferAttribute(pos, i).add(g.position).toArray() as Vec3);
           pts.push(a.fromBufferAttribute(pos, i + 1).add(g.position).toArray() as Vec3);
         }
-        if (pts.length >= 2) out.push(pts);
+        if (pts.length >= 2) out.push({ pts, src: { k: "edge", id, edgeId: eg.edgeId } });
       }
     }
     for (const sk of this.shownSketches.keys()) {
-      for (const pr of sk.profiles) {
+      if (sk.id === this.curveSkipSketch) continue;
+      for (const [index, pr] of sk.profiles.entries()) {
         if (pr.kind === "region") continue;
         const o = pr.kind === "path" ? pr.pts : pr.kind === "axis" ? [pr.a, pr.b] : outline(pr);
         const loop = isClosed(pr) ? [...o, o[0]] : o;
-        if (loop.length >= 2) out.push(loop.map((q) => toWorld(sk.plane, q)));
+        if (loop.length >= 2) out.push({ pts: loop.map((q) => toWorld(sk.plane, q)), src: { k: "sketch", sketchId: sk.id, index } });
       }
     }
     return out;
@@ -947,9 +977,9 @@ export class Viewport {
       const p = v3(w).project(this.camera);
       return { x: ((p.x + 1) / 2) * r.width, y: ((1 - p.y) / 2) * r.height, z: p.z };
     };
-    let best: { pts: Vec3[]; seg: number; t: number } | null = null;
+    let best: { pts: Vec3[]; src: CurveSrc; seg: number; t: number } | null = null;
     let bestD = EDGE_PICK_PX * 1.3;
-    for (const pts of this.curves()) {
+    for (const { pts, src } of this.curves()) {
       for (let i = 0; i + 1 < pts.length; i++) {
         const sa = scr(pts[i]);
         const sb = scr(pts[i + 1]);
@@ -960,15 +990,16 @@ export class Viewport {
         const t = len2 ? Math.min(1, Math.max(0, ((px - sa.x) * dx + (py - sa.y) * dy) / len2)) : 0;
         const d = Math.hypot(sa.x + t * dx - px, sa.y + t * dy - py);
         if (d >= bestD) continue;
-        const w = v3(pts[i]).lerp(v3(pts[i + 1]), t);
-        if (w.distanceTo(origin) > surfaceDist * 1.01 + 0.5) continue;
-        best = { pts, seg: i, t };
+        const t3 = this.depthCorrect(t, v3(pts[i]), v3(pts[i + 1]));
+        const w = v3(pts[i]).lerp(v3(pts[i + 1]), t3);
+        if (w.distanceTo(origin) > surfaceDist + this.depthTol(surfaceDist)) continue;
+        best = { pts, src, seg: i, t: t3 };
         bestD = d;
       }
     }
     if (!best) return null;
     // Доля длины кривой до точки касания
-    const { pts, seg, t } = best;
+    const { pts, src, seg, t } = best;
     const len = (i: number) => v3(pts[i]).distanceTo(v3(pts[i + 1]));
     let total = 0;
     let before = 0;
@@ -977,7 +1008,7 @@ export class Viewport {
       total += len(i);
     }
     const at = v3(pts[seg]).lerp(v3(pts[seg + 1]), t).toArray() as Vec3;
-    return { kind: "curve", pts, s: total > 0 ? (before + len(seg) * t) / total : 0, at };
+    return { kind: "curve", pts, s: total > 0 ? (before + len(seg) * t) / total : 0, at, src };
   }
 
   /** Вершина тела (конец ребра) ближе всего к пальцу, не закрытая поверхностью */
@@ -995,7 +1026,7 @@ export class Viewport {
           const p = v.clone().project(this.camera);
           if (p.z > 1) continue;
           const d = Math.hypot(((p.x + 1) / 2) * r.width - (cx - r.left), ((1 - p.y) / 2) * r.height - (cy - r.top));
-          if (d >= bestD || v.distanceTo(origin) > surfaceDist * 1.01 + 0.5) continue;
+          if (d >= bestD || v.distanceTo(origin) > surfaceDist + this.depthTol(surfaceDist)) continue;
           best = { kind: "vertex", id, at: [v.x, v.y, v.z] };
           bestD = d;
         }
@@ -1016,7 +1047,7 @@ export class Viewport {
           if (p.z > 1) continue;
           const d = Math.hypot(((p.x + 1) / 2) * r.width - (cx - r.left), ((1 - p.y) / 2) * r.height - (cy - r.top));
           // При равенстве выигрывает точка эскиза (она могла лечь на вершину тела)
-          if (d > bestD || v.distanceTo(origin) > surfaceDist * 1.01 + 0.5) continue;
+          if (d > bestD || v.distanceTo(origin) > surfaceDist + this.depthTol(surfaceDist)) continue;
           best = { kind: "vertex", id: -1, sketchId: sk.id, at: [+w[0].toFixed(6), +w[1].toFixed(6), +w[2].toFixed(6)] };
           bestD = d;
         }
@@ -1062,6 +1093,20 @@ export class Viewport {
   }
 
   /** Предпросмотр создаваемой плоскости */
+  /** Выбранная траектория (толстой линией) и линии эскизов, которые можно выбрать (зелёным) */
+  setPath(lines: Vec3[][], offered: Vec3[][] = []) {
+    clearGroup(this.pathRoot);
+    const add = (list: Vec3[][], color: number, linewidth: number, order: number) => {
+      const pos = list.flatMap((pts) => pts.slice(1).flatMap((q, i) => [...pts[i], ...q]));
+      if (!pos.length) return;
+      const line = new LineSegments2(new LineSegmentsGeometry().setPositions(pos), new LineMaterial({ color, linewidth, depthTest: false }));
+      line.renderOrder = order;
+      this.pathRoot.add(line);
+    };
+    add(offered, HOVER_COLOR, 3, 3);
+    add(lines, HL_COLOR, 5, 4);
+  }
+
   setPlanePreview(pl: SketchPlane | null) {
     clearGroup(this.planePreview);
     if (pl) this.planePreview.add(this.buildPlane(pl, 0xffb02e, 0.22));
