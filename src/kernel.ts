@@ -460,7 +460,8 @@ export async function importFile(file: File): Promise<Shape[]> {
 }
 
 function combined(shapes: Shape[]): AnyShape {
-  return shapes.length === 1 ? shapes[0] : makeCompound(shapes);
+  // makeCompound удаляет переданные фигуры — отдаём копии, иначе экспорт портит открытый проект
+  return shapes.length === 1 ? shapes[0] : makeCompound(shapes.map((s) => s.clone()));
 }
 
 export function exportSTL(shapes: Shape[]): Blob {

@@ -346,7 +346,6 @@ export class Viewport {
     this.gizmo = new TransformControls(this.camera, this.renderer.domElement);
     this.gizmo.setMode("translate");
     this.gizmo.setSize(1.3);
-    this.gizmo.setTranslationSnap(1);
     this.gizmo.addEventListener("dragging-changed", (e) => {
       const dragging = (e as unknown as { value: boolean }).value;
       this.orbit.enabled = !dragging;
@@ -374,9 +373,13 @@ export class Viewport {
       const h = this.handleState;
       if (h && this.gizmo.object === this.handle) {
         const p = this.handle.position;
-        this.handleDist = dot(sub([p.x, p.y, p.z], h.origin), h.normal);
+        const d = dot(sub([p.x, p.y, p.z], h.origin), h.normal);
+        this.setHandleDistance(this.gridSnap ? Math.round(d) : d);
         h.onChange(this.handleDist);
-      } else if (obj && this.gizmo.dragging) this.showDragLabel(obj);
+      } else if (obj && this.gizmo.dragging) {
+        if (this.gizmoMode === "translate" && this.gridSnap) obj.position.sub(this.dragStart).round().add(this.dragStart);
+        this.showDragLabel(obj);
+      }
     });
     this.scene.add(this.gizmo.getHelper());
 
@@ -497,7 +500,8 @@ export class Viewport {
 
   setGridSnap(on: boolean) {
     this.gridSnap = on;
-    this.gizmo.setTranslationSnap(on ? 1 : null);
+    // Шаг перемещения (1 мм) считаем сами в objectChange: TransformControls округляет координату,
+    // а не смещение, и от дробного начала получалось 3.1, 4.1, 5.1 вместо 3, 4, 5
     this.gizmo.setScaleSnap(on ? 0.05 : null);
   }
 

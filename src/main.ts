@@ -3476,14 +3476,46 @@ function curveFrame(pts: Vec3[], s: number): { at: Vec3; tan: Vec3 } | null {
     return pts[pts.length - 1];
   };
   const L = Math.max(0, Math.min(1, s)) * total;
-  // Касательная — по соседним точкам кривой (сглаживает ломаную дуг и окружностей)
-  const e = Math.min(total * 0.01, 0.5);
-  const a = pointAt(L - e);
-  const b = pointAt(L + e);
-  const tan: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const n = Math.hypot(...tan);
-  if (n < 1e-12) return null;
-  return { at: pointAt(L), tan: [tan[0] / n, tan[1] / n, tan[2] / n] };
+  const tan = curveTangent(pts, L);
+  return tan && { at: pointAt(L), tan };
+}
+
+/**
+ * Касательная ломаной на расстоянии L от начала. Кривое ребро приходит отрезками, и направление
+ * самого отрезка отличается от касательной дуги на градусы. Поэтому берём касательные в вершинах
+ * (биссектриса соседних отрезков) и плавно переходим от одной к другой. На изломе не сглаживаем.
+ */
+function curveTangent(pts: Vec3[], L: number): Vec3 | null {
+  const unit = (v: Vec3): Vec3 => {
+    const n = Math.hypot(...v) || 1;
+    return [v[0] / n, v[1] / n, v[2] / n];
+  };
+  const p = pts.filter((q, i) => !i || Math.hypot(q[0] - pts[i - 1][0], q[1] - pts[i - 1][1], q[2] - pts[i - 1][2]) > 1e-9);
+  const n = p.length - 1;
+  if (n < 1) return null;
+  const vec = (i: number): Vec3 => [p[i + 1][0] - p[i][0], p[i + 1][1] - p[i][1], p[i + 1][2] - p[i][2]];
+  const lens = p.slice(1).map((_, i) => Math.hypot(...vec(i)));
+  const dirs = lens.map((_, i) => unit(vec(i)));
+  const closed = n > 2 && Math.hypot(p[n][0] - p[0][0], p[n][1] - p[0][1], p[n][2] - p[0][2]) < 1e-6;
+  let i = 0;
+  while (i < n - 1 && L > lens[i]) L -= lens[i++];
+  const d = dirs[i];
+  const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const joint = (j: number): Vec3 | null => {
+    const o = dirs[closed ? (j + n) % n : j];
+    // Излом больше 20° — это угол, а не гладкая кривая
+    return o && dot(o, d) > 0.94 ? unit([o[0] + d[0], o[1] + d[1], o[2] + d[2]]) : null;
+  };
+  // У конца кривой соседа нет — продолжаем её с той же кривизной
+  const mirror = (t: Vec3): Vec3 => {
+    const k = 2 * dot(d, t);
+    return [k * d[0] - t[0], k * d[1] - t[1], k * d[2] - t[2]];
+  };
+  const [a, b] = [joint(i - 1), joint(i + 1)];
+  const from = a ?? (b ? mirror(b) : d);
+  const to = b ?? (a ? mirror(a) : d);
+  const t = Math.max(0, Math.min(1, L / lens[i]));
+  return unit([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t, from[2] + (to[2] - from[2]) * t]);
 }
 
 const curveLength = (pts: Vec3[]) => pts.slice(1).reduce((acc, q, i) => acc + Math.hypot(q[0] - pts[i][0], q[1] - pts[i][1], q[2] - pts[i][2]), 0);
